@@ -1,3 +1,286 @@
+from datetime import date
+from decimal import Decimal
+
+from django.contrib.auth.models import User
 from django.test import TestCase
 
-# Create your tests here.
+from ledger.models import (
+    Account,
+    ImportJob,
+    Price,
+    Split,
+    SystemSettings,
+    Transaction,
+    UserPreferences,
+    get_price,
+)
+from ledger.templatetags import ledger_tags
+
+
+class AccountTests(TestCase):
+    def test_full_path_root(self):
+        acct = Account.objects.create(name='Assets', account_type=Account.ASSET)
+        self.assertEqual(acct.full_path(), 'Assets')
+
+    def test_full_path_nested(self):
+        root = Account.objects.create(name='Assets', account_type=Account.ASSET)
+        bank = Account.objects.create(name='Bank', account_type=Account.BANK, parent=root)
+        checking = Account.objects.create(name='Checking', account_type=Account.BANK, parent=bank)
+        self.assertEqual(checking.full_path(), 'Assets:Bank:Checking')
+        self.assertEqual(str(checking), 'Assets:Bank:Checking')
+
+    def test_normal_balance_debit_types(self):
+        for t in (Account.ASSET, Account.BANK, Account.CASH,
+                  Account.RECEIVABLE, Account.STOCK, Account.MUTUAL, Account.EXPENSE):
+            acct = Account(account_type=t)
+            self.assertEqual(acct.normal_balance, 1, f'{t} should be debit-positive')
+
+    def test_normal_balance_credit_types(self):
+        for t in (Account.LIABILITY, Account.CREDIT, Account.PAYABLE,
+                  Account.INCOME, Account.EQUITY):
+            acct = Account(account_type=t)
+            self.assertEqual(acct.normal_balance, -1, f'{t} should be credit-positive')
+
+
+class BalanceTests(TestCase):
+    def setUp(self):
+        self.txn = Transaction.objects.create(post_date=date(2026, 1, 1), description='t')
+
+    def _split(self, account, value, quantity=None):
+        return Split.objects.create(
+            transaction=self.txn, account=account,
+            value_num=Decimal(value),
+            quantity_num=None if quantity is None else Decimal(quantity),
+        )
+
+    def test_balance_empty_account_is_zero(self):
+        acct = Account.objects.create(name='Bank', account_type=Account.BANK)
+        self.assertEqual(acct.balance(), Decimal('0'))
+
+    def test_balance_debit_account_sums_positive(self):
+        acct = Account.objects.create(name='Bank', account_type=Account.BANK)
+        self._split(acct, '100.00')
+        self._split(acct, '25.50')
+        self.assertEqual(acct.balance(), Decimal('125.50'))
+
+    def test_balance_credit_account_flips_sign(self):
+        acct = Account.objects.create(name='Salary', account_type=Account.INCOME)
+        # Income splits are stored negative; normal_balance flips them positive.
+        self._split(acct, '-2000.00')
+        self.assertEqual(acct.balance(), Decimal('2000.00'))
+
+    def test_balance_prefers_quantity_over_value(self):
+        acct = Account.objects.create(name='Shares', account_type=Account.STOCK)
+        # quantity_num (native commodity) is used when present, else value_num.
+        self._split(acct, '1500.00', quantity='10')
+        self._split(acct, '300.00')  # no quantity -> value_num used
+        self.assertEqual(acct.balance(), Decimal('310'))
+
+
+class TransactionTests(TestCase):
+    def test_is_balanced_true_when_splits_sum_to_zero(self):
+        txn = Transaction.objects.create(post_date=date(2026, 1, 1))
+        a = Account.objects.create(name='Bank', account_type=Account.BANK)
+        b = Account.objects.create(name='Food', account_type=Account.EXPENSE)
+        Split.objects.create(transaction=txn, account=a, value_num=Decimal('-50.00'))
+        Split.objects.create(transaction=txn, account=b, value_num=Decimal('50.00'))
+        self.assertTrue(txn.is_balanced())
+
+    def test_is_balanced_false_when_unbalanced(self):
+        txn = Transaction.objects.create(post_date=date(2026, 1, 1))
+        a = Account.objects.create(name='Bank', account_type=Account.BANK)
+        Split.objects.create(transaction=txn, account=a, value_num=Decimal('-50.00'))
+        self.assertFalse(txn.is_balanced())
+
+    def test_is_balanced_true_with_no_splits(self):
+        txn = Transaction.objects.create(post_date=date(2026, 1, 1))
+        self.assertTrue(txn.is_balanced())
+
+
+class SplitTests(TestCase):
+    def setUp(self):
+        self.txn = Transaction.objects.create(post_date=date(2026, 1, 1))
+        self.acct = Account.objects.create(name='Bank', account_type=Account.BANK)
+
+    def test_display_amount_uses_value_when_no_quantity(self):
+        s = Split.objects.create(transaction=self.txn, account=self.acct, value_num=Decimal('42.00'))
+        self.assertEqual(s.display_amount, Decimal('42.00'))
+
+    def test_display_amount_uses_quantity_when_present(self):
+        s = Split.objects.create(
+            transaction=self.txn, account=self.acct,
+            value_num=Decimal('1500.00'), quantity_num=Decimal('10.000000'),
+        )
+        self.assertEqual(s.display_amount, Decimal('10.000000'))
+
+    def test_display_amount_zero_quantity_is_not_treated_as_missing(self):
+        s = Split.objects.create(
+            transaction=self.txn, account=self.acct,
+            value_num=Decimal('5.00'), quantity_num=Decimal('0'),
+        )
+        self.assertEqual(s.display_amount, Decimal('0'))
+
+
+class UserPreferencesTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user('alice')
+
+    def test_for_user_creates_once(self):
+        p1 = UserPreferences.for_user(self.user)
+        p2 = UserPreferences.for_user(self.user)
+        self.assertEqual(p1.pk, p2.pk)
+        self.assertEqual(UserPreferences.objects.filter(user=self.user).count(), 1)
+
+    def test_format_amount_period_separator(self):
+        p = UserPreferences(currency_symbol='$', currency_before=True, decimal_separator='.')
+        self.assertEqual(p.format_amount(Decimal('1234.5')), '$1,234.50')
+
+    def test_format_amount_comma_separator(self):
+        p = UserPreferences(currency_symbol='€', currency_before=True, decimal_separator=',')
+        self.assertEqual(p.format_amount(Decimal('1234.5')), '€1.234,50')
+
+    def test_format_amount_symbol_after(self):
+        p = UserPreferences(currency_symbol='€', currency_before=False, decimal_separator=',')
+        self.assertEqual(p.format_amount(Decimal('1234.5')), '1.234,50 €')
+
+
+class GetPriceTests(TestCase):
+    def test_same_currency_is_one(self):
+        self.assertEqual(get_price('EUR', 'EUR'), Decimal('1'))
+
+    def test_direct_lookup(self):
+        Price.objects.create(commodity_mnemonic='EUR', currency='USD',
+                             date=date(2026, 1, 1), value_num=Decimal('1.1'))
+        self.assertEqual(get_price('EUR', 'USD', date(2026, 1, 5)), Decimal('1.1'))
+
+    def test_returns_most_recent_on_or_before_date(self):
+        Price.objects.create(commodity_mnemonic='EUR', currency='USD',
+                             date=date(2026, 1, 1), value_num=Decimal('1.10'))
+        Price.objects.create(commodity_mnemonic='EUR', currency='USD',
+                             date=date(2026, 1, 3), value_num=Decimal('1.20'))
+        Price.objects.create(commodity_mnemonic='EUR', currency='USD',
+                             date=date(2026, 1, 10), value_num=Decimal('1.30'))
+        self.assertEqual(get_price('EUR', 'USD', date(2026, 1, 5)), Decimal('1.20'))
+
+    def test_ignores_future_dates(self):
+        Price.objects.create(commodity_mnemonic='EUR', currency='USD',
+                             date=date(2026, 2, 1), value_num=Decimal('1.5'))
+        self.assertIsNone(get_price('EUR', 'USD', date(2026, 1, 1)))
+
+    def test_inverse_lookup(self):
+        # Only USD->EUR stored; asking EUR->USD should invert it.
+        Price.objects.create(commodity_mnemonic='USD', currency='EUR',
+                             date=date(2026, 1, 1), value_num=Decimal('0.8'))
+        self.assertEqual(get_price('EUR', 'USD', date(2026, 1, 5)), Decimal('1') / Decimal('0.8'))
+
+    def test_no_price_returns_none(self):
+        self.assertIsNone(get_price('EUR', 'JPY', date(2026, 1, 1)))
+
+
+class ImportJobTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user('bob')
+
+    def test_result_roundtrip(self):
+        job = ImportJob.objects.create(user=self.user)
+        job.set_result({'accounts': 3, 'transactions': 10})
+        job.save()
+        job.refresh_from_db()
+        self.assertEqual(job.get_result(), {'accounts': 3, 'transactions': 10})
+
+    def test_get_result_empty_default(self):
+        job = ImportJob.objects.create(user=self.user)
+        self.assertEqual(job.get_result(), {})
+
+    def test_defaults(self):
+        job = ImportJob.objects.create(user=self.user)
+        self.assertEqual(job.status, ImportJob.PENDING)
+        self.assertEqual(job.kind, ImportJob.GNUCASH)
+
+
+class SystemSettingsTests(TestCase):
+    def test_get_creates_singleton(self):
+        s = SystemSettings.get()
+        self.assertEqual(s.pk, 1)
+        self.assertEqual(SystemSettings.objects.count(), 1)
+
+    def test_save_always_forces_pk_one(self):
+        s = SystemSettings.get()
+        s.base_currency = 'GBP'
+        s.save()
+        self.assertEqual(s.pk, 1)
+        self.assertEqual(SystemSettings.objects.count(), 1)
+        self.assertEqual(SystemSettings.get().base_currency, 'GBP')
+
+    def test_delete_is_noop(self):
+        s = SystemSettings.get()
+        s.delete()
+        self.assertEqual(SystemSettings.objects.count(), 1)
+
+
+class TemplateTagTests(TestCase):
+    def test_account_type_label_known(self):
+        self.assertEqual(ledger_tags.account_type_label('ASSET'), 'Assets')
+        self.assertEqual(ledger_tags.account_type_label('EXPENSE'), 'Expenses')
+
+    def test_account_type_label_unknown_titlecased(self):
+        self.assertEqual(ledger_tags.account_type_label('MUTUAL'), 'Mutual')
+
+    def test_amt_none_prefs_or_value_passthrough(self):
+        self.assertIsNone(ledger_tags.amt(None, object()))
+        self.assertEqual(ledger_tags.amt(Decimal('1'), None), Decimal('1'))
+
+    def test_amt_period_positive(self):
+        p = UserPreferences(currency_symbol='$', currency_before=True, decimal_separator='.')
+        self.assertEqual(ledger_tags.amt(Decimal('1234.5'), p), '$1,234.50')
+
+    def test_amt_comma_negative(self):
+        p = UserPreferences(currency_symbol='€', currency_before=True, decimal_separator=',')
+        self.assertEqual(ledger_tags.amt(Decimal('-1234.5'), p), '-€1.234,50')
+
+    def test_amt_symbol_after(self):
+        p = UserPreferences(currency_symbol='€', currency_before=False, decimal_separator='.')
+        # A non-breaking space separates amount and symbol so they don't wrap in HTML.
+        self.assertEqual(ledger_tags.amt(Decimal('10'), p), '10.00 €')
+
+    def test_amt_invalid_value_passthrough(self):
+        p = UserPreferences(currency_symbol='$', currency_before=True, decimal_separator='.')
+        self.assertEqual(ledger_tags.amt('not-a-number', p), 'not-a-number')
+
+    def test_num_default_two_places(self):
+        p = UserPreferences(decimal_separator='.')
+        self.assertEqual(ledger_tags.num(Decimal('1234.5'), p), '1,234.50')
+
+    def test_num_respects_decimal_places_override(self):
+        class Prefs:
+            decimal_separator = '.'
+            decimal_places = 4
+        self.assertEqual(ledger_tags.num(Decimal('1.23456'), Prefs()), '1.2346')
+
+    def test_num_comma_negative(self):
+        p = UserPreferences(decimal_separator=',')
+        self.assertEqual(ledger_tags.num(Decimal('-1234.5'), p), '-1.234,50')
+
+    def test_num_for_acct_uses_smallest_fraction(self):
+        acct = Account(name='JPY', account_type=Account.CASH, smallest_fraction=1)
+        p = UserPreferences(decimal_separator='.')
+        self.assertEqual(ledger_tags.num_for_acct(Decimal('1234.5'), p, acct), '1,234')
+
+    def test_num_for_acct_thousandths(self):
+        acct = Account(name='Fund', account_type=Account.MUTUAL, smallest_fraction=1000)
+        p = UserPreferences(decimal_separator='.')
+        self.assertEqual(ledger_tags.num_for_acct(Decimal('12.3456'), p, acct), '12.346')
+
+    def test_num_for_acct_none_account_returns_value_unformatted(self):
+        # With no account there's no fraction to format against; the value passes through.
+        self.assertEqual(ledger_tags.num_for_acct(Decimal('5'), None, None), Decimal('5'))
+
+    def test_num_for_acct_none_value(self):
+        self.assertEqual(ledger_tags.num_for_acct(None, None, None), '')
+
+    def test_udate_formats_with_preference(self):
+        p = UserPreferences(date_format='%d/%m/%Y')
+        self.assertEqual(ledger_tags.udate(date(2026, 1, 31), p), '31/01/2026')
+
+    def test_udate_none_passthrough(self):
+        self.assertIsNone(ledger_tags.udate(None, UserPreferences()))
