@@ -43,13 +43,13 @@
         {% for s in splits %}
         <tr class="inline-split-row">
           <td style="padding:4px 6px;">
-            <select name="split_{{ forloop.counter0 }}_account" required
-                    style="width:100%;padding:4px 6px;font-size:.82rem;border:1px solid var(--border);border-radius:4px;">
-              <option value="">— account —</option>
-              {% for acc in all_accounts %}
-              <option value="{{ acc.id }}" {% if acc.id == s.account.id %}selected{% endif %}>{{ acc.full_path }}</option>
-              {% endfor %}
-            </select>
+            <div class="acct-picker">
+              <input type="text" class="acct-picker-search" placeholder="Cerca conto…" autocomplete="off"
+                     style="width:100%;padding:4px 6px;font-size:.82rem;">
+              <input type="hidden" class="acct-picker-value" name="split_{{ forloop.counter0 }}_account"
+                     value="{{ s.account.id }}" required>
+              <div class="acct-picker-drop"></div>
+            </div>
           </td>
           <td style="padding:4px 6px;">
             <input type="text" name="split_{{ forloop.counter0 }}_memo" value="{{ s.memo }}"
@@ -94,9 +94,7 @@
   </form>
 </div>
 
-<!-- Account options for cloning into new rows -->
-<datalist id="pi-accounts-src" style="display:none;">
-  {% for acc in all_accounts %}
-  <option data-id="{{ acc.id }}">{{ acc.full_path }}</option>
-  {% endfor %}
-</datalist>
+<!-- Accounts (alphabetical) for the searchable picker -->
+<script id="pi-accounts-json" type="application/json">
+[{% for acc in all_accounts %}{"id":{{ acc.id }},"name":"{{ acc.full_path|escapejs }}"}{% if not forloop.last %},{% endif %}{% endfor %}]
+</script>

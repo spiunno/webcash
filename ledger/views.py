@@ -15,6 +15,7 @@ from .models import Account, Transaction, Split, UserPreferences, Price, CURRENC
 from .gnucash_import import import_file
 from .fineco_import import import_file as import_fineco_file
 from .amex_import import import_file as import_amex_file
+from .cedolino_import import import_file as import_cedolino_file
 
 
 # ---------------------------------------------------------------------------
@@ -278,10 +279,10 @@ def import_gnucash(request):
 @login_required
 def import_job_status(request, job_id):
     job = get_object_or_404(ImportJob, pk=job_id, user=request.user)
-    return render(request, 'ledger/import_progress.html', {'job': job})
     templates_by_kind = {
         ImportJob.FINECO: 'ledger/import_fineco_progress.html',
         ImportJob.AMEX: 'ledger/import_amex_progress.html',
+        ImportJob.CEDOLINO: 'ledger/import_cedolino_progress.html',
     }
     template = templates_by_kind.get(job.kind, 'ledger/import_progress.html')
     return render(request, template, {'job': job})
@@ -465,6 +466,97 @@ def import_amex(request):
 
 
 # ---------------------------------------------------------------------------
+# Payslip / cedolino PDF import
+# ---------------------------------------------------------------------------
+
+def _run_cedolino_import_job(job_id, tmp_path, account_id, post_date):
+    """Run the payslip PDF import in a background thread."""
+    # Each thread needs its own DB connection
+    connection.close()
+
+    from .models import Account, ImportJob  # avoid circular at module level
+
+    job = ImportJob.objects.get(pk=job_id)
+    job.status = ImportJob.RUNNING
+    job.save(update_fields=['status'])
+
+    def progress_cb(phase, current, total):
+        ImportJob.objects.filter(pk=job_id).update(
+            phase=phase, progress=current, total=total
+        )
+
+    try:
+        account = Account.objects.get(pk=account_id)
+        stats = import_cedolino_file(tmp_path, account, post_date, progress_cb=progress_cb)
+        job = ImportJob.objects.get(pk=job_id)
+        job.status = ImportJob.DONE
+        job.set_result(stats)
+        job.phase = 'Done'
+        job.save(update_fields=['status', 'result_json', 'phase'])
+    except Exception as exc:
+        ImportJob.objects.filter(pk=job_id).update(
+            status=ImportJob.ERROR,
+            error_msg=str(exc),
+            phase='Error',
+        )
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        connection.close()
+
+
+@login_required
+def import_cedolino(request):
+    from datetime import date as date_type
+
+    accounts = Account.objects.filter(hidden=False, placeholder=False).order_by('name')
+    errors = []
+
+    if request.method == 'POST':
+        account_id = request.POST.get('account_id')
+        post_date_str = request.POST.get('post_date', '')
+        account = Account.objects.filter(pk=account_id).first() if account_id else None
+        uploaded = request.FILES.get('cedolino_file')
+
+        post_date = None
+        if post_date_str:
+            try:
+                post_date = date_type.fromisoformat(post_date_str)
+            except ValueError:
+                pass
+
+        if account is None:
+            errors.append('Please choose a target account.')
+        if post_date is None:
+            errors.append('Please choose a valid post date.')
+        if not uploaded:
+            errors.append('Please choose a PDF file.')
+
+        if not errors:
+            with tempfile.NamedTemporaryFile(delete=False, suffix='.pdf') as tmp:
+                for chunk in uploaded.chunks():
+                    tmp.write(chunk)
+                tmp_path = tmp.name
+
+            job = ImportJob.objects.create(user=request.user, kind=ImportJob.CEDOLINO)
+            thread = threading.Thread(
+                target=_run_cedolino_import_job,
+                args=(job.pk, tmp_path, account.pk, post_date),
+                daemon=True,
+            )
+            thread.start()
+            return redirect('import_job_status', job_id=job.pk)
+
+    return render(request, 'ledger/import_cedolino.html', {
+        'accounts': accounts,
+        'default_date': date_type.today().isoformat(),
+        'errors': errors,
+    })
+
+
+# ---------------------------------------------------------------------------
 # Transaction delete / duplicate
 # ---------------------------------------------------------------------------
 
@@ -524,7 +616,7 @@ def transaction_edit(request, txn_id):
     txn = get_object_or_404(Transaction, pk=txn_id)
     prefs = UserPreferences.for_user(request.user)
     accts_qs = Account.objects if prefs.show_hidden_accounts else Account.objects.filter(hidden=False)
-    all_accounts = accts_qs.order_by('account_type', 'name')
+    all_accounts = sorted(accts_qs.select_related('parent'), key=lambda a: a.full_path().lower())
     account_tree = _build_tree()
     back = request.GET.get('back', '')
 

@@ -259,13 +259,15 @@ class ImportJob(models.Model):
     ERROR   = 'error'
     STATUS_CHOICES = [(PENDING, 'Pending'), (RUNNING, 'Running'), (DONE, 'Done'), (ERROR, 'Error')]
 
-    GNUCASH = 'gnucash'
-    FINECO  = 'fineco'
-    AMEX    = 'amex'
+    GNUCASH  = 'gnucash'
+    FINECO   = 'fineco'
+    AMEX     = 'amex'
+    CEDOLINO = 'cedolino'
     KIND_CHOICES = [
         (GNUCASH, 'GnuCash file'),
         (FINECO, 'Fineco statement (PDF)'),
         (AMEX, 'American Express statement (PDF)'),
+        (CEDOLINO, 'Payslip / cedolino (PDF)'),
     ]
 
     user       = models.ForeignKey(User, on_delete=models.CASCADE, related_name='import_jobs')

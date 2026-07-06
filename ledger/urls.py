@@ -9,6 +9,7 @@ urlpatterns = [
     path('import/', views.import_gnucash, name='import_gnucash'),
     path('import/fineco/', views.import_fineco, name='import_fineco'),
     path('import/amex/', views.import_amex, name='import_amex'),
+    path('import/cedolino/', views.import_cedolino, name='import_cedolino'),
     path('import/<int:job_id>/', views.import_job_status, name='import_job_status'),
     path('import/<int:job_id>/progress/', views.import_job_progress, name='import_job_progress'),
     path('preferences/', views.preferences, name='preferences'),
