@@ -14,9 +14,10 @@ transparently; you do not need to decompress the file first.
 
 ### Via the web UI
 
-1. Sign in and go to **Import GnuCash file** in the sidebar (or `/import/`).
+1. Sign in and choose **File → Import GnuCash file…** (or go to `/import/`).
 2. Choose your `.gnucash` file and click **Import**.
-3. A summary message reports how many accounts and transactions were created or skipped.
+3. The import runs in the background with a progress bar; when it finishes, a
+   summary reports how many accounts and transactions were created or skipped.
 
 ### Via the command line
 
@@ -51,32 +52,46 @@ multiple times or import incremental exports — duplicates are never created.
 ### Accounts
 
 - Full account tree, preserving parent/child hierarchy
-- Account type is mapped from GnuCash's extended set to WebCash's five types:
+- Account type is preserved granularly — WebCash keeps GnuCash's specific types
+  rather than collapsing them, so they map (almost) one-to-one:
 
   | GnuCash type | WebCash type |
   |---|---|
-  | ASSET, BANK, CASH, STOCK, MUTUAL, RECEIVABLE | ASSET |
-  | LIABILITY, CREDIT, PAYABLE | LIABILITY |
+  | ASSET | ASSET |
+  | BANK | BANK |
+  | CASH | CASH |
+  | CREDIT, CREDIT CARD | CREDIT |
+  | LIABILITY | LIABILITY |
   | INCOME | INCOME |
   | EXPENSE | EXPENSE |
   | EQUITY | EQUITY |
+  | STOCK | STOCK |
+  | MUTUAL | MUTUAL |
+  | RECEIVABLE | RECEIVABLE |
+  | PAYABLE | PAYABLE |
+  | ROOT | EQUITY (invisible root) |
 
-- Commodity mnemonic (e.g. `USD`, `EUR`) is preserved per account
-- `placeholder` flag is imported
+  Each of these still belongs to one of two normal-balance families — see
+  [architecture.md](architecture.md#double-entry-bookkeeping).
+
+- Commodity mnemonic (e.g. `USD`, `EUR`, a ticker) and its namespace
+  (`CURRENCY` vs `SECURITY`) are preserved per account
+- `placeholder` flag is imported (read from the account's slots)
 
 ### Transactions
 
 - Post date (the date the transaction occurred, not when it was entered)
 - Description
-- All splits with exact decimal values
+- All splits with exact decimal values, including each split's `quantity`
+  (the amount in the account's own commodity) when it differs from the value
 
 ### What is NOT imported
 
 - Scheduled transactions
 - Budget data
-- Price history / currency exchange rates
+- Standalone price history / currency exchange rates (import those with the
+  `update_prices` command instead)
 - Account notes / slot data beyond `placeholder`
-- Multi-currency split quantities (only the value in the transaction currency is stored)
 
 ## Value precision
 
