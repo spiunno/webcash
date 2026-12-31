@@ -242,14 +242,22 @@ function initAccountPicker(pickerEl, accounts, selectedId) {
   };
 }
 
-(function(){
+window.attachNewTxnForm = function () {
+  const panel  = document.getElementById('new-txn-panel');
   const form   = document.getElementById('new-txn-form');
+  if (!form) return;
+  window.initDatepickers?.(panel || form);
   const modeIn = document.getElementById('new-mode');
   const simple = document.getElementById('new-simple-section');
   const multi  = document.getElementById('new-multi-section');
   const toggle = document.getElementById('new-toggle-multi');
   const acDrop = document.getElementById('new-ac-dropdown');
   const descIn = document.getElementById('new-description');
+
+  // Clean up any document-level listener from an earlier render of this partial
+  if (window._newTxnDocController) window._newTxnDocController.abort();
+  window._newTxnDocController = new AbortController();
+  const docSignal = window._newTxnDocController.signal;
 
   // ── Date ──────────────────────────────────────────────────────────────
   const isoIn = document.getElementById('new-date-iso');
@@ -357,7 +365,7 @@ function initAccountPicker(pickerEl, accounts, selectedId) {
 
   document.addEventListener('click', e => {
     if (!acDrop.contains(e.target) && e.target !== descIn) acDrop.style.display = 'none';
-  });
+  }, { signal: docSignal });
 
   // ── Multi-split toggle ────────────────────────────────────────────────
   const accounts = JSON.parse(document.getElementById('new-accounts-json').textContent);
@@ -402,6 +410,7 @@ function initAccountPicker(pickerEl, accounts, selectedId) {
   }
 
   const splitsBody = document.getElementById('new-splits-body');
+  splitsBody.addEventListener('input', updateBalance);
 
   function renumberSplits() {
     splitsBody.querySelectorAll('.nm-split-row').forEach((r, i) => {
@@ -489,7 +498,6 @@ function initAccountPicker(pickerEl, accounts, selectedId) {
         initSplitRowPicker(row, accId);
         attachRemove(row);
       });
-      splitsBody.addEventListener('input', updateBalance);
       updateBalance();
       simple.style.display = 'none'; multi.style.display = '';
       toggle.textContent = 'Hide multi-split';
@@ -530,17 +538,21 @@ function initAccountPicker(pickerEl, accounts, selectedId) {
     }
 
     const res = await fetch(form.action, { method: 'POST', body: new FormData(form) });
-    if (res.ok) {
-      const data = await res.json().catch(() => null);
+    const bodyText = await res.text();
+    if (res.ok && (res.headers.get('content-type') || '').includes('application/json')) {
+      const data = JSON.parse(bodyText);
       if (data && data.ok) { location.reload(); return; }
     }
-    // Errors: re-render form
-    const panel = document.getElementById('new-txn-panel');
-    panel.innerHTML = await res.text();
-    attachNewTxnForm();
+    // Errors: re-render form and re-attach handlers/datepickers
+    const targetPanel = document.getElementById('new-txn-panel');
+    if (targetPanel) {
+      targetPanel.innerHTML = bodyText;
+      window.attachNewTxnForm();
+    }
   });
 
-})();
+};
+window.attachNewTxnForm();
 </script>
 
 <style>

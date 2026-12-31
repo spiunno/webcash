@@ -584,6 +584,8 @@ function upgradeSelectToPicker(selectEl, accounts) {
   }
 
   function attachFxListeners(fxRow, splitRow) {
+    if (fxRow.dataset.fxAttached === '1') return;
+    fxRow.dataset.fxAttached = '1';
     const amtEl = fxRow.querySelector('.fx-amount');
     const forEl = fxRow.querySelector('.fx-foreign');
     const rateEl = fxRow.querySelector('.fx-rate');
