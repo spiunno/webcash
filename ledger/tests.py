@@ -286,6 +286,148 @@ class TemplateTagTests(TestCase):
         self.assertIsNone(ledger_tags.udate(None, UserPreferences()))
 
 
+class SettingsConfigurationTests(TestCase):
+    def test_parse_database_url_sqlite_fallback(self):
+        from pathlib import Path
+        from webcash.settings import _parse_database_url
+
+        base = Path('/tmp/webcash-test')
+        cfg = _parse_database_url('', base)
+        self.assertEqual(cfg['ENGINE'], 'django.db.backends.sqlite3')
+        self.assertEqual(cfg['NAME'], base / 'db.sqlite3')
+
+    def test_parse_database_url_postgres_unquotes_and_preserves_options(self):
+        from pathlib import Path
+        from webcash.settings import _parse_database_url
+
+        url = 'postgresql://user%2B1:p%40ss%3Aword%2F1@db.internal:5433/my%20db?sslmode=require&connect_timeout=10'
+        cfg = _parse_database_url(url, Path('/tmp'))
+        self.assertEqual(cfg['ENGINE'], 'django.db.backends.postgresql')
+        self.assertEqual(cfg['NAME'], 'my db')
+        self.assertEqual(cfg['USER'], 'user+1')
+        self.assertEqual(cfg['PASSWORD'], 'p@ss:word/1')
+        self.assertEqual(cfg['HOST'], 'db.internal')
+        self.assertEqual(cfg['PORT'], '5433')
+        self.assertEqual(cfg['OPTIONS'], {'sslmode': 'require', 'connect_timeout': '10'})
+
+    def test_parse_database_url_postgres_defaults(self):
+        from pathlib import Path
+        from webcash.settings import _parse_database_url
+
+        cfg = _parse_database_url('postgres://alice@localhost/webcash', Path('/tmp'))
+        self.assertEqual(cfg['ENGINE'], 'django.db.backends.postgresql')
+        self.assertEqual(cfg['USER'], 'alice')
+        self.assertEqual(cfg['PASSWORD'], '')
+        self.assertEqual(cfg['PORT'], '5432')
+        self.assertNotIn('OPTIONS', cfg)
+
+    def test_env_helpers_trim_whitespace_and_parse_booleans(self):
+        import os
+        from unittest import mock
+        from webcash.settings import _env_bool, _env_list
+
+        with mock.patch.dict(os.environ, {'TEST_HOSTS': ' a.example.com , , b.example.com '}, clear=False):
+            self.assertEqual(_env_list('TEST_HOSTS'), ['a.example.com', 'b.example.com'])
+
+        with mock.patch.dict(os.environ, {'TEST_FLAG': 'false'}, clear=False):
+            self.assertFalse(_env_bool('TEST_FLAG', True))
+        with mock.patch.dict(os.environ, {'TEST_FLAG': 'True'}, clear=False):
+            self.assertTrue(_env_bool('TEST_FLAG', False))
+
+    def test_load_dotenv_sets_missing_vars_without_overriding(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from webcash.settings import _load_dotenv
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env_file = Path(tmpdir) / '.env'
+            env_file.write_text(
+                '# comment\n'
+                'WEBCASH_TEST_A=from_dotenv\n'
+                'export WEBCASH_TEST_B="quoted value"\n'
+                'WEBCASH_TEST_EXISTING=from_dotenv\n',
+                encoding='utf-8',
+            )
+            with mock.patch.dict(os.environ, {'WEBCASH_TEST_EXISTING': 'from_env'}, clear=False):
+                os.environ.pop('WEBCASH_TEST_A', None)
+                os.environ.pop('WEBCASH_TEST_B', None)
+                _load_dotenv(env_file)
+                self.assertEqual(os.environ.get('WEBCASH_TEST_A'), 'from_dotenv')
+                self.assertEqual(os.environ.get('WEBCASH_TEST_B'), 'quoted value')
+                self.assertEqual(os.environ.get('WEBCASH_TEST_EXISTING'), 'from_env')
+
+    def test_production_mode_requires_non_default_secret_key(self):
+        import subprocess
+        import sys
+        from webcash.settings import BASE_DIR
+
+        env = {
+            'PATH': '',
+            'DEBUG': 'False',
+            'SECRET_KEY': 'django-insecure-test',
+        }
+        res = subprocess.run(
+            [sys.executable, '-c', 'import webcash.settings'],
+            cwd=str(BASE_DIR),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('ImproperlyConfigured', res.stderr)
+
+    def test_dotenv_database_url_loaded_before_databases_evaluated(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        import importlib
+        import webcash.settings as settings_mod
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            (tmp_path / '.env').write_text(
+                'DATABASE_URL=postgres://dotenv_user:s%40cret@pg.local:5432/ledgerdb?sslmode=require\n'
+                'DEBUG=False\n'
+                'SECRET_KEY=prod-super-secret-key-0123456789abcdefghijklmnopqrstuvwxyz!\n'
+                'ALLOWED_HOSTS= webcash.example.com , \n'
+                'CSRF_TRUSTED_ORIGINS=https://webcash.example.com\n'
+                'USE_X_FORWARDED_PROTO=True\n',
+                encoding='utf-8',
+            )
+            saved = {k: os.environ.get(k) for k in (
+                'DATABASE_URL', 'DEBUG', 'SECRET_KEY', 'ALLOWED_HOSTS',
+                'CSRF_TRUSTED_ORIGINS', 'USE_X_FORWARDED_PROTO',
+            )}
+            try:
+                for k in saved:
+                    os.environ.pop(k, None)
+                orig_load = settings_mod._load_dotenv
+                # Point _load_dotenv at the temp .env when module is re-executed
+                ns = {'__file__': str(Path(settings_mod.__file__))}
+                src = Path(settings_mod.__file__).read_text(encoding='utf-8')
+                src = src.replace("_load_dotenv(BASE_DIR / '.env')", f"_load_dotenv(Path({str(tmp_path / '.env')!r}))")
+                exec(compile(src, settings_mod.__file__, 'exec'), ns)
+                self.assertEqual(ns['DATABASES']['default']['ENGINE'], 'django.db.backends.postgresql')
+                self.assertEqual(ns['DATABASES']['default']['USER'], 'dotenv_user')
+                self.assertEqual(ns['DATABASES']['default']['PASSWORD'], 's@cret')
+                self.assertEqual(ns['DATABASES']['default']['OPTIONS'], {'sslmode': 'require'})
+                self.assertFalse(ns['DEBUG'])
+                self.assertEqual(ns['ALLOWED_HOSTS'], ['webcash.example.com'])
+                self.assertEqual(ns['CSRF_TRUSTED_ORIGINS'], ['https://webcash.example.com'])
+                self.assertTrue(ns['SECURE_SSL_REDIRECT'])
+                self.assertTrue(ns['SESSION_COOKIE_SECURE'])
+                self.assertTrue(ns['CSRF_COOKIE_SECURE'])
+                self.assertEqual(ns['SECURE_HSTS_SECONDS'], 31536000)
+                self.assertEqual(ns['SECURE_PROXY_SSL_HEADER'], ('HTTP_X_FORWARDED_PROTO', 'https'))
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
 class TransactionDuplicateViewTests(TestCase):
     def setUp(self):
         self.user = User.objects.create_user('alice', password='testpassword123')
