@@ -518,7 +518,6 @@ function initAccountPicker(pickerEl, accounts, selectedId) {
 
   const table  = document.getElementById('register-table');
   const tbody  = table?.querySelector('tbody');
-  if (!tbody) return;
 
   /* ═══════════════════════════════════════════════════════════
      COLUMN DEFINITIONS
@@ -538,157 +537,159 @@ function initAccountPicker(pickerEl, accounts, selectedId) {
   // Default: memo hidden
   const hidden = new Set([4]);
 
-  /* ── Helpers ── */
-  function allCells(colIdx) {
-    return table.querySelectorAll(`th[data-col="${colIdx}"], td[data-col="${colIdx}"]`);
-  }
-  function applyColVisibility() {
-    COLS.forEach(c => {
-      if (!c.label) return;
-      allCells(c.idx).forEach(el => el.classList.toggle('col-hidden', hidden.has(c.idx)));
-    });
-    // Adjust detail-row colspan
-    const visible = COLS.filter(c => !hidden.has(c.idx)).length;
-    table.querySelectorAll('td.detail-cell').forEach(td => td.colSpan = visible);
-  }
-
-  /* ═══════════════════════════════════════════════════════════
-     COLUMNS DROPDOWN
-  ═══════════════════════════════════════════════════════════ */
-  const colsBtn  = document.getElementById('reg-cols-btn');
-  const colsDrop = document.getElementById('reg-cols-dropdown');
-
-  // Build checkboxes
-  COLS.filter(c => c.label).forEach(c => {
-    const item = document.createElement('label');
-    item.className = 'col-check-item';
-    item.innerHTML = `<input type="checkbox" ${hidden.has(c.idx) ? '' : 'checked'}> ${c.label}`;
-    item.querySelector('input').addEventListener('change', ev => {
-      if (ev.target.checked) hidden.delete(c.idx); else hidden.add(c.idx);
-      applyColVisibility();
-    });
-    colsDrop.appendChild(item);
-  });
-
-  colsBtn.addEventListener('click', e => {
-    e.stopPropagation();
-    colsDrop.style.display = colsDrop.style.display === 'none' ? '' : 'none';
-    colsBtn.classList.toggle('active', colsDrop.style.display !== 'none');
-  });
-  document.addEventListener('click', e => {
-    if (!colsDrop.contains(e.target) && e.target !== colsBtn) {
-      colsDrop.style.display = 'none'; colsBtn.classList.remove('active');
-    }
-  });
-
-  applyColVisibility();   // apply defaults on load
-
-  /* ═══════════════════════════════════════════════════════════
-     SORT
-  ═══════════════════════════════════════════════════════════ */
-  let sortState = { col: null, asc: true };
-
-  // Collect row pairs: [register-row, detail-row]
-  function rowPairs() {
-    const pairs = [];
-    const rows = Array.from(tbody.children);
-    for (let i = 0; i < rows.length; i += 2) {
-      pairs.push([rows[i], rows[i + 1]]);
-    }
-    return pairs;
-  }
-
-  function sortVal(row, colIdx, type) {
-    const td = row.querySelector(`td[data-col="${colIdx}"]`);
-    if (!td) return '';
-    const raw = td.dataset.sort;
-    if (raw !== undefined) {
-      return type === 'num' ? (parseFloat(raw) || 0) : raw;
-    }
-    return td.textContent.trim().toLowerCase();
-  }
-
-  table.querySelectorAll('th.sortable').forEach(th => {
-    th.addEventListener('click', () => {
-      const col  = parseInt(th.dataset.col);
-      const type = th.dataset.type;
-      if (sortState.col === col) sortState.asc = !sortState.asc;
-      else { sortState.col = col; sortState.asc = true; }
-
-      // Update arrows
-      table.querySelectorAll('th.sortable').forEach(h => h.classList.remove('sort-asc', 'sort-desc'));
-      th.classList.add(sortState.asc ? 'sort-asc' : 'sort-desc');
-
-      const pairs = rowPairs();
-      pairs.sort((a, b) => {
-        const va = sortVal(a[0], col, type);
-        const vb = sortVal(b[0], col, type);
-        let cmp = va < vb ? -1 : va > vb ? 1 : 0;
-        return sortState.asc ? cmp : -cmp;
-      });
-      pairs.forEach(([r, d]) => { tbody.appendChild(r); tbody.appendChild(d); });
-      applyFilter();  // recount
-    });
-  });
-
-  /* ═══════════════════════════════════════════════════════════
-     FILTER
-  ═══════════════════════════════════════════════════════════ */
-  const filterBtn = document.getElementById('reg-filter-btn');
-  const filterRow = document.getElementById('filter-row');
-  const matchCount = document.getElementById('reg-match-count');
-  const filters = {};  // colIdx → string
-
-  filterBtn.addEventListener('click', () => {
-    const open = filterRow.style.display === '';
-    filterRow.style.display = open ? 'none' : '';
-    filterBtn.classList.toggle('active', !open);
-    if (!open) filterRow.querySelector('input')?.focus();
-    else { Object.keys(filters).forEach(k => delete filters[k]); applyFilter(); }
-  });
-
-  table.querySelectorAll('.filter-input').forEach(inp => {
-    inp.addEventListener('input', () => {
-      const col = inp.dataset.col;
-      filters[col] = inp.value.trim().toLowerCase();
-      applyFilter();
-    });
-  });
-
-  function applyFilter() {
-    const pairs = rowPairs();
-    const active = Object.entries(filters).filter(([, v]) => v.length > 0);
-    let visible = 0;
-    pairs.forEach(([reg, det]) => {
-      const show = active.every(([col, val]) => {
-        const td = reg.querySelector(`td[data-col="${col}"]`);
-        return !td || td.textContent.trim().toLowerCase().includes(val);
-      });
-      reg.style.display   = show ? '' : 'none';
-      det.style.display   = 'none';  // always collapse filtered rows
-      if (show) { visible++; reg.classList.remove('expanded'); }
-    });
-    const total = pairs.length;
-    matchCount.textContent = active.length > 0 ? `${visible} of ${total} transactions` : '';
-  }
-
-  /* ═══════════════════════════════════════════════════════════
-     EXPAND / COLLAPSE
-  ═══════════════════════════════════════════════════════════ */
-  document.querySelectorAll('.register-row').forEach(row => {
-    row.addEventListener('click', function (e) {
-      if (e.target.tagName === 'A' || e.target.tagName === 'BUTTON' || e.target.closest('[data-col="8"]')) return;
-      const txnId = this.dataset.txn;
-      const detail = document.querySelector(`.detail-row[data-for="${txnId}"]`);
-      const isOpen = detail.style.display !== 'none';
-      closeAll();
-      if (!isOpen) { detail.style.display = ''; this.classList.add('expanded'); }
-    });
-  });
-
   function closeAll() {
     document.querySelectorAll('.detail-row').forEach(d => d.style.display = 'none');
     document.querySelectorAll('.register-row').forEach(r => r.classList.remove('expanded'));
+  }
+
+  if (tbody) {
+    /* ── Helpers ── */
+    function allCells(colIdx) {
+      return table.querySelectorAll(`th[data-col="${colIdx}"], td[data-col="${colIdx}"]`);
+    }
+    function applyColVisibility() {
+      COLS.forEach(c => {
+        if (!c.label) return;
+        allCells(c.idx).forEach(el => el.classList.toggle('col-hidden', hidden.has(c.idx)));
+      });
+      // Adjust detail-row colspan
+      const visible = COLS.filter(c => !hidden.has(c.idx)).length;
+      table.querySelectorAll('td.detail-cell').forEach(td => td.colSpan = visible);
+    }
+
+    /* ═══════════════════════════════════════════════════════════
+       COLUMNS DROPDOWN
+    ═══════════════════════════════════════════════════════════ */
+    const colsBtn  = document.getElementById('reg-cols-btn');
+    const colsDrop = document.getElementById('reg-cols-dropdown');
+
+    // Build checkboxes
+    COLS.filter(c => c.label).forEach(c => {
+      const item = document.createElement('label');
+      item.className = 'col-check-item';
+      item.innerHTML = `<input type="checkbox" ${hidden.has(c.idx) ? '' : 'checked'}> ${c.label}`;
+      item.querySelector('input').addEventListener('change', ev => {
+        if (ev.target.checked) hidden.delete(c.idx); else hidden.add(c.idx);
+        applyColVisibility();
+      });
+      colsDrop.appendChild(item);
+    });
+
+    colsBtn.addEventListener('click', e => {
+      e.stopPropagation();
+      colsDrop.style.display = colsDrop.style.display === 'none' ? '' : 'none';
+      colsBtn.classList.toggle('active', colsDrop.style.display !== 'none');
+    });
+    document.addEventListener('click', e => {
+      if (!colsDrop.contains(e.target) && e.target !== colsBtn) {
+        colsDrop.style.display = 'none'; colsBtn.classList.remove('active');
+      }
+    });
+
+    applyColVisibility();   // apply defaults on load
+
+    /* ═══════════════════════════════════════════════════════════
+       SORT
+    ═══════════════════════════════════════════════════════════ */
+    let sortState = { col: null, asc: true };
+
+    // Collect row pairs: [register-row, detail-row]
+    function rowPairs() {
+      const pairs = [];
+      const rows = Array.from(tbody.children);
+      for (let i = 0; i < rows.length; i += 2) {
+        pairs.push([rows[i], rows[i + 1]]);
+      }
+      return pairs;
+    }
+
+    function sortVal(row, colIdx, type) {
+      const td = row.querySelector(`td[data-col="${colIdx}"]`);
+      if (!td) return '';
+      const raw = td.dataset.sort;
+      if (raw !== undefined) {
+        return type === 'num' ? (parseFloat(raw) || 0) : raw;
+      }
+      return td.textContent.trim().toLowerCase();
+    }
+
+    table.querySelectorAll('th.sortable').forEach(th => {
+      th.addEventListener('click', () => {
+        const col  = parseInt(th.dataset.col);
+        const type = th.dataset.type;
+        if (sortState.col === col) sortState.asc = !sortState.asc;
+        else { sortState.col = col; sortState.asc = true; }
+
+        // Update arrows
+        table.querySelectorAll('th.sortable').forEach(h => h.classList.remove('sort-asc', 'sort-desc'));
+        th.classList.add(sortState.asc ? 'sort-asc' : 'sort-desc');
+
+        const pairs = rowPairs();
+        pairs.sort((a, b) => {
+          const va = sortVal(a[0], col, type);
+          const vb = sortVal(b[0], col, type);
+          let cmp = va < vb ? -1 : va > vb ? 1 : 0;
+          return sortState.asc ? cmp : -cmp;
+        });
+        pairs.forEach(([r, d]) => { tbody.appendChild(r); tbody.appendChild(d); });
+        applyFilter();  // recount
+      });
+    });
+
+    /* ═══════════════════════════════════════════════════════════
+       FILTER
+    ═══════════════════════════════════════════════════════════ */
+    const filterBtn = document.getElementById('reg-filter-btn');
+    const filterRow = document.getElementById('filter-row');
+    const matchCount = document.getElementById('reg-match-count');
+    const filters = {};  // colIdx → string
+
+    filterBtn.addEventListener('click', () => {
+      const open = filterRow.style.display === '';
+      filterRow.style.display = open ? 'none' : '';
+      filterBtn.classList.toggle('active', !open);
+      if (!open) filterRow.querySelector('input')?.focus();
+      else { Object.keys(filters).forEach(k => delete filters[k]); applyFilter(); }
+    });
+
+    table.querySelectorAll('.filter-input').forEach(inp => {
+      inp.addEventListener('input', () => {
+        const col = inp.dataset.col;
+        filters[col] = inp.value.trim().toLowerCase();
+        applyFilter();
+      });
+    });
+
+    function applyFilter() {
+      const pairs = rowPairs();
+      const active = Object.entries(filters).filter(([, v]) => v.length > 0);
+      let visible = 0;
+      pairs.forEach(([reg, det]) => {
+        const show = active.every(([col, val]) => {
+          const td = reg.querySelector(`td[data-col="${col}"]`);
+          return !td || td.textContent.trim().toLowerCase().includes(val);
+        });
+        reg.style.display   = show ? '' : 'none';
+        det.style.display   = 'none';  // always collapse filtered rows
+        if (show) { visible++; reg.classList.remove('expanded'); }
+      });
+      const total = pairs.length;
+      matchCount.textContent = active.length > 0 ? `${visible} of ${total} transactions` : '';
+    }
+
+    /* ═══════════════════════════════════════════════════════════
+       EXPAND / COLLAPSE (delegated so lazy-loaded rows work too)
+    ═══════════════════════════════════════════════════════════ */
+    tbody.addEventListener('click', function (e) {
+      const row = e.target.closest('.register-row');
+      if (!row || !tbody.contains(row)) return;
+      if (e.target.closest('a, button, [data-col="8"]')) return;
+      const detail = row.nextElementSibling;
+      if (!detail || !detail.classList.contains('detail-row')) return;
+      const isOpen = detail.style.display !== 'none';
+      closeAll();
+      if (!isOpen) { detail.style.display = ''; row.classList.add('expanded'); }
+    });
   }
 
   /* ═══════════════════════════════════════════════════════════
@@ -709,10 +710,10 @@ function initAccountPicker(pickerEl, accounts, selectedId) {
   });
 
   /* ═══════════════════════════════════════════════════════════
-     CONFIRMED TOGGLE (Clr badges)
+     CONFIRMED TOGGLE (Clr badges — exclude reconciled 'R' badges)
   ═══════════════════════════════════════════════════════════ */
   document.addEventListener('click', async function (e) {
-    const badge = e.target.closest('.clr-badge[data-split-id]');
+    const badge = e.target.closest('.clr-badge[data-split-id]:not(.clr-R):not(.clr-R-clickable)');
     if (!badge) return;
     e.stopPropagation();
     const splitId = badge.dataset.splitId;
@@ -793,8 +794,6 @@ function initAccountPicker(pickerEl, accounts, selectedId) {
           badge.className = 'clr-badge clr-N';
           badge.title = 'Not confirmed — click to confirm';
           badge.dataset.confirmed = '0';
-          delete badge.dataset.splitId;
-          badge.dataset.splitId = splitId;
           badge.style.cursor = 'pointer';
         }
       }
@@ -820,12 +819,15 @@ function initAccountPicker(pickerEl, accounts, selectedId) {
     newPanel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     const res = await fetch(btn.dataset.url);
     newPanel.innerHTML = await res.text();
-    window.initDatepickers?.(newPanel);
-    newPanel.querySelectorAll('script:not([type]), script[type="text/javascript"]').forEach(s => {
-      const live = document.createElement('script');
-      live.textContent = s.textContent;
-      document.head.appendChild(live);
-    });
+    if (typeof window.attachNewTxnForm === 'function') {
+      window.attachNewTxnForm();
+    } else {
+      newPanel.querySelectorAll('script:not([type]), script[type="text/javascript"]').forEach(s => {
+        const live = document.createElement('script');
+        live.textContent = s.textContent;
+        document.head.appendChild(live);
+      });
+    }
     newPanel.querySelector('#new-description')?.focus();
   });
 
@@ -967,11 +969,13 @@ function initAccountPicker(pickerEl, accounts, selectedId) {
         r.querySelector('.pi-debit').value = (d - c).toFixed(4);
       });
       const res = await fetch(form.action, { method: 'POST', body: new FormData(form) });
-      if (res.ok) {
-        const data = await res.json().catch(() => null);
+      const bodyText = await res.text();
+      if (res.ok && (res.headers.get('content-type') || '').includes('application/json')) {
+        const data = JSON.parse(bodyText);
         if (data && data.ok) { location.reload(); return; }
       }
-      inner.innerHTML = await res.text();
+      inner.innerHTML = bodyText;
+      window.initDatepickers?.(inner);
       attachInlineForm(inner, detailRow);
     });
   }

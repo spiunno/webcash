@@ -38,8 +38,8 @@ window.CURRENT_TAB = {id:'dashboard', label:'Dashboard', url:'{% url "dashboard"
   </div>
   <div class="summary-card">
     <div class="label">Net Income</div>
-    <div class="value {% if income > expenses %}positive{% else %}negative{% endif %}">
-      {{ income|amt:prefs }}
+    <div class="value {% if net_income >= 0 %}positive{% else %}negative{% endif %}">
+      {{ net_income|amt:prefs }}
     </div>
   </div>
 </div>
@@ -71,8 +71,10 @@ window.CURRENT_TAB = {id:'dashboard', label:'Dashboard', url:'{% url "dashboard"
         <td class="amount">
           {% for s in txn.splits.all %}
             {% if s.value_num > 0 %}
-              {{ s.display_amount|num:prefs }}
-              <span class="ccy-tag" style="font-size:.7rem;opacity:.55;">{{ s.account.commodity_mnemonic }}</span>
+              <div>
+                {{ s.display_amount|num:prefs }}
+                <span class="ccy-tag" style="font-size:.7rem;opacity:.55;">{{ s.account.commodity_mnemonic }}</span>
+              </div>
             {% endif %}
           {% endfor %}
         </td>

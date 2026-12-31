@@ -64,6 +64,7 @@ def dashboard(request):
     income     = sum_types([Account.INCOME], negate=True)
     expenses   = sum_types([Account.EXPENSE])
     net_worth = assets - liabilities
+    net_income = income - expenses
 
     account_tree = _build_tree()
     recent_txns = Transaction.objects.prefetch_related('splits__account').order_by('-post_date', '-enter_date')[:20]
@@ -74,6 +75,7 @@ def dashboard(request):
         'income': income,
         'expenses': expenses,
         'net_worth': net_worth,
+        'net_income': net_income,
         'account_tree': account_tree,
         'recent_txns': recent_txns,
     })
@@ -584,24 +586,24 @@ def transaction_duplicate(request, txn_id):
         from django.http import HttpResponseNotAllowed
         return HttpResponseNotAllowed(['POST'])
     from datetime import date
+    from django.db import transaction as db_transaction
     txn = get_object_or_404(Transaction, pk=txn_id)
     back = request.POST.get('back', '')
-    new_txn = Transaction.objects.create(
-        post_date=date.today(),
-        description=txn.description,
-        notes=txn.notes,
-        currency=txn.currency,
-    )
-    for sp in txn.splits.all():
-        Split.objects.create(
-            transaction=new_txn,
-            account=sp.account,
-            memo=sp.memo,
-            value_num=sp.value_num,
-            value_denom=sp.value_denom,
-            quantity_num=sp.quantity_num,
-            quantity_denom=sp.quantity_denom,
+    with db_transaction.atomic():
+        new_txn = Transaction.objects.create(
+            post_date=date.today(),
+            description=txn.description,
+            notes=txn.notes,
+            currency=txn.currency,
         )
+        for sp in txn.splits.all():
+            Split.objects.create(
+                transaction=new_txn,
+                account=sp.account,
+                memo=sp.memo,
+                value_num=sp.value_num,
+                quantity_num=sp.quantity_num,
+            )
     if back:
         return redirect(back)
     return redirect('dashboard')

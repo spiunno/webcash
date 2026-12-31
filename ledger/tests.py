@@ -428,3 +428,125 @@ class SettingsConfigurationTests(TestCase):
                         os.environ.pop(k, None)
                     else:
                         os.environ[k] = v
+class TransactionDuplicateViewTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user('alice', password='testpassword123')
+        self.client.force_login(self.user)
+        self.bank = Account.objects.create(name='Bank', account_type=Account.BANK, commodity_mnemonic='EUR')
+        self.fx = Account.objects.create(name='USD Cash', account_type=Account.CASH, commodity_mnemonic='USD')
+        self.txn = Transaction.objects.create(
+            post_date=date(2026, 1, 10),
+            description='Transfer to USD',
+            notes='FX transfer',
+            currency='EUR',
+        )
+        Split.objects.create(
+            transaction=self.txn, account=self.bank,
+            value_num=Decimal('-100.0000'), memo='out', reconciled=True, confirmed=True,
+        )
+        Split.objects.create(
+            transaction=self.txn, account=self.fx,
+            value_num=Decimal('100.0000'), quantity_num=Decimal('110.500000'), memo='in',
+        )
+
+    def test_duplicate_requires_post(self):
+        resp = self.client.get(f'/transaction/{self.txn.pk}/duplicate/')
+        self.assertEqual(resp.status_code, 405)
+
+    def test_duplicate_copies_transaction_and_splits(self):
+        back_url = f'/account/{self.bank.pk}/'
+        resp = self.client.post(f'/transaction/{self.txn.pk}/duplicate/', {'back': back_url})
+        self.assertRedirects(resp, back_url)
+        self.assertEqual(Transaction.objects.count(), 2)
+
+        dup = Transaction.objects.exclude(pk=self.txn.pk).get()
+        self.assertEqual(dup.post_date, date.today())
+        self.assertEqual(dup.description, 'Transfer to USD')
+        self.assertEqual(dup.notes, 'FX transfer')
+        self.assertEqual(dup.currency, 'EUR')
+
+        splits = list(dup.splits.order_by('value_num'))
+        self.assertEqual(len(splits), 2)
+        self.assertEqual(splits[0].account, self.bank)
+        self.assertEqual(splits[0].value_num, Decimal('-100.0000'))
+        self.assertIsNone(splits[0].quantity_num)
+        self.assertEqual(splits[0].memo, 'out')
+        self.assertFalse(splits[0].reconciled)
+        self.assertFalse(splits[0].confirmed)
+
+        self.assertEqual(splits[1].account, self.fx)
+        self.assertEqual(splits[1].value_num, Decimal('100.0000'))
+        self.assertEqual(splits[1].quantity_num, Decimal('110.500000'))
+        self.assertEqual(splits[1].memo, 'in')
+
+    def test_duplicate_redirects_to_dashboard_without_back(self):
+        resp = self.client.post(f'/transaction/{self.txn.pk}/duplicate/')
+        self.assertRedirects(resp, '/')
+
+
+class DashboardViewTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user('bob', password='testpassword123')
+        self.client.force_login(self.user)
+        UserPreferences.objects.create(
+            user=self.user, currency_symbol='€', currency_before=True, decimal_separator='.',
+        )
+        self.bank = Account.objects.create(name='Bank', account_type=Account.BANK)
+        self.salary = Account.objects.create(name='Salary', account_type=Account.INCOME)
+        self.food = Account.objects.create(name='Food', account_type=Account.EXPENSE)
+        self.rent = Account.objects.create(name='Rent', account_type=Account.EXPENSE)
+
+    def test_net_income_displays_income_minus_expenses(self):
+        t1 = Transaction.objects.create(post_date=date(2026, 2, 1), description='Paycheck')
+        Split.objects.create(transaction=t1, account=self.bank, value_num=Decimal('1000.00'))
+        Split.objects.create(transaction=t1, account=self.salary, value_num=Decimal('-1000.00'))
+
+        t2 = Transaction.objects.create(post_date=date(2026, 2, 2), description='Bills')
+        Split.objects.create(transaction=t2, account=self.bank, value_num=Decimal('-1250.00'))
+        Split.objects.create(transaction=t2, account=self.food, value_num=Decimal('250.00'))
+        Split.objects.create(transaction=t2, account=self.rent, value_num=Decimal('1000.00'))
+
+        resp = self.client.get('/')
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.context['income'], Decimal('1000.00'))
+        self.assertEqual(resp.context['expenses'], Decimal('1250.00'))
+        self.assertEqual(resp.context['net_income'], Decimal('-250.00'))
+        self.assertContains(resp, '-€250.00')
+        # Multi-split positive amounts render in separate divs rather than concatenated inline
+        self.assertContains(resp, '<div>')
+
+
+class RegisterAndFormWorkflowTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user('carol', password='testpassword123')
+        self.client.force_login(self.user)
+        self.bank = Account.objects.create(name='Checking', account_type=Account.BANK)
+        self.food = Account.objects.create(name='Groceries', account_type=Account.EXPENSE)
+        self.txn = Transaction.objects.create(post_date=date(2026, 3, 1), description='Market')
+        Split.objects.create(transaction=self.txn, account=self.bank, value_num=Decimal('-40.00'))
+        Split.objects.create(transaction=self.txn, account=self.food, value_num=Decimal('40.00'))
+
+    def test_register_delegates_expand_and_excludes_reconciled_from_toggle(self):
+        resp = self.client.get(f'/account/{self.bank.pk}/')
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode()
+        self.assertIn("tbody.addEventListener('click'", html)
+        self.assertIn('.clr-badge[data-split-id]:not(.clr-R):not(.clr-R-clickable)', html)
+        self.assertIn('window.initDatepickers?.(inner)', html)
+        self.assertNotIn('if (!tbody) return;', html)
+
+    def test_new_transaction_partial_validation_error_defines_reinit_hook(self):
+        resp = self.client.post(
+            f'/account/{self.bank.pk}/new/?partial=1',
+            {'partial': '1', 'mode': 'simple', 'post_date': '2026-03-05', 'description': 'Missing acct'},
+        )
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode()
+        self.assertIn('Please select a destination account.', html)
+        self.assertIn('window.attachNewTxnForm = function', html)
+        self.assertIn('window.attachNewTxnForm();', html)
+
+    def test_transaction_edit_guards_duplicate_fx_listeners(self):
+        resp = self.client.get(f'/transaction/{self.txn.pk}/edit/')
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, "fxRow.dataset.fxAttached === '1'")
