@@ -7,6 +7,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}WebCash{% endblock %}</title>
   <link rel="stylesheet" href="{% static 'ledger/app.css' %}?v=4">
+  <script src="{% static 'ledger/app.js' %}?v=1"></script>
   {# Each page declares its tab identity here, before the tab-bar script #}
   <script>{% block tab_script %}
     window.CURRENT_TAB = {id:'accounts', label:'Accounts', url:'{% url "accounts_overview" %}', closeable:false};

@@ -777,3 +777,113 @@ class ProfileAndPreferencesViewTests(TestCase):
         self.assertTrue(self.user.check_password('NewStrong!Password2'))
         # Still authenticated on subsequent request
         self.assertEqual(self.client.get(reverse('preferences')).status_code, 200)
+
+
+class RefactoringAndPerformanceTests(TestCase):
+    def setUp(self):
+        from .models import UserPreferences
+
+        self.user = User.objects.create_user(username='perfuser', password='StrongPass!987')
+        UserPreferences.for_user(self.user)
+        self.client.force_login(self.user)
+        self.eur_bank = Account.objects.create(
+            name='EUR Bank', account_type=Account.BANK, commodity_mnemonic='EUR'
+        )
+        self.usd_bank = Account.objects.create(
+            name='USD Bank', account_type=Account.BANK, commodity_mnemonic='USD'
+        )
+        self.expense = Account.objects.create(
+            name='Travel', account_type=Account.EXPENSE, commodity_mnemonic='USD'
+        )
+
+    def test_price_lookup_cache_matches_get_price_semantics(self):
+        from ledger.models import get_price
+        from ledger.services.prices import PriceLookupCache
+
+        Price.objects.create(
+            commodity_mnemonic='EUR', currency='USD', date=date(2025, 1, 1), value_num=Decimal('1.05')
+        )
+        Price.objects.create(
+            commodity_mnemonic='EUR', currency='USD', date=date(2025, 3, 1), value_num=Decimal('1.10')
+        )
+
+        with self.assertNumQueries(1):
+            cache = PriceLookupCache(max_date=date(2025, 12, 31))
+
+        with self.assertNumQueries(0):
+            self.assertEqual(cache.get('EUR', 'EUR', date(2025, 2, 1)), Decimal('1'))
+            self.assertEqual(cache.get('EUR', 'USD', date(2025, 2, 1)), Decimal('1.05'))
+            self.assertEqual(cache.get('EUR', 'USD', date(2025, 3, 1)), Decimal('1.10'))
+            self.assertEqual(cache.get('USD', 'EUR', date(2025, 3, 15)), Decimal('1') / Decimal('1.10'))
+            self.assertIsNone(cache.get('EUR', 'USD', date(2024, 12, 31)))
+            self.assertIsNone(cache.get('EUR', 'JPY', date(2025, 6, 1)))
+
+        self.assertEqual(
+            cache.get('USD', 'EUR', date(2025, 3, 15)),
+            get_price('USD', 'EUR', date(2025, 3, 15)),
+        )
+
+    def test_integrity_report_has_no_n_plus_one_queries(self):
+        # Create 15 transactions with missing descriptions and single splits
+        # (previously each triggered an N+1 t.splits.count() query).
+        for i in range(15):
+            txn = Transaction.objects.create(post_date=date(2025, 1, 1) + timedelta(days=i), description='')
+            Split.objects.create(transaction=txn, account=self.eur_bank, value_num=Decimal('10.00'))
+
+        # Auth (session + user) + prefs + transactions + prefetched splits + flagged splits = ~6 queries
+        with self.assertNumQueries(6):
+            resp = self.client.get(reverse('integrity_report'))
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.context['total_txns'], 15)
+        self.assertEqual(resp.context['total_splits'], 15)
+
+    def test_reports_preload_prices_without_per_interval_queries(self):
+        for month in range(1, 13):
+            Price.objects.create(
+                commodity_mnemonic='USD',
+                currency='EUR',
+                date=date(2025, month, 1),
+                value_num=Decimal('0.90') + Decimal(month) * Decimal('0.001'),
+            )
+            txn = Transaction.objects.create(
+                post_date=date(2025, month, 15), description=f'Trip {month}', currency='USD'
+            )
+            Split.objects.create(transaction=txn, account=self.usd_bank, value_num=Decimal('-100.00'))
+            Split.objects.create(transaction=txn, account=self.expense, value_num=Decimal('100.00'))
+
+        # 12 monthly intervals must stay constant-query (session + user + accounts + splits + prices = 5)
+        with self.assertNumQueries(5):
+            nw = self.client.get(reverse('networth_report_data'), {
+                'start': '2025-01-01',
+                'end': '2025-12-31',
+                'step': 'month',
+                'currency': 'EUR',
+                'accounts': str(self.usd_bank.pk),
+            })
+        self.assertEqual(nw.status_code, 200)
+        self.assertEqual(len(nw.json()['dates']), 12)
+        self.assertEqual(nw.json()['missing_prices'], [])
+
+        # Flow report: session + user + selected accounts + all accounts + splits (with subquery) + prices = 6
+        with self.assertNumQueries(6):
+            fl = self.client.get(reverse('expense_report_data'), {
+                'start': '2025-01-01',
+                'end': '2025-12-31',
+                'step': 'month',
+                'currency': 'EUR',
+                'accounts': str(self.expense.pk),
+            })
+        self.assertEqual(fl.status_code, 200)
+        self.assertEqual(len(fl.json()['dates']), 12)
+        self.assertEqual(fl.json()['missing_prices'], [])
+
+    def test_shared_app_js_loaded_and_dead_template_removed(self):
+        from pathlib import Path
+        from django.conf import settings
+
+        resp = self.client.get(reverse('dashboard'))
+        self.assertContains(resp, '/static/ledger/app.js')
+        self.assertFalse(
+            (Path(settings.BASE_DIR) / 'templates' / 'ledger' / '_account_node.html').exists()
+        )
+
