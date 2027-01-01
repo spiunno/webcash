@@ -92,9 +92,17 @@ class Account(models.Model):
         return self.full_path()
 
     def full_path(self):
-        if self.parent:
-            return f'{self.parent.full_path()}:{self.name}'
-        return self.name
+        parts = []
+        cur = self
+        visited = set()
+        while cur is not None:
+            key = ('pk', cur.pk) if cur.pk is not None else ('id', id(cur))
+            if key in visited:
+                break
+            visited.add(key)
+            parts.append(cur.name)
+            cur = cur.parent
+        return ':'.join(reversed(parts))
 
     @property
     def normal_balance(self):

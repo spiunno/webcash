@@ -2,11 +2,11 @@ import json
 import os
 import tempfile
 import threading
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib.auth import authenticate, login, logout
 from django.contrib.auth.decorators import login_required
-from django.db import connection
+from django.db import connection, transaction as db_transaction
 from django.db.models import Sum
 from django.contrib import messages
 from django.http import JsonResponse
@@ -613,21 +613,35 @@ def transaction_duplicate(request, txn_id):
 # Transaction edit
 # ---------------------------------------------------------------------------
 
+def _parse_finite_decimal(raw_str):
+    """Parse a user-supplied decimal string and reject NaN/Infinity."""
+    try:
+        val = Decimal(raw_str.replace(',', '.'))
+    except (InvalidOperation, ValueError, AttributeError):
+        raise ValueError('Invalid decimal')
+    if not val.is_finite():
+        raise ValueError('Non-finite decimal')
+    return val
+
+
 @login_required
 def transaction_edit(request, txn_id):
+    from datetime import date as date_type
+
     txn = get_object_or_404(Transaction, pk=txn_id)
     prefs = UserPreferences.for_user(request.user)
     accts_qs = Account.objects if prefs.show_hidden_accounts else Account.objects.filter(hidden=False)
     all_accounts = sorted(accts_qs.select_related('parent'), key=lambda a: a.full_path().lower())
     account_tree = _build_tree()
-    back = request.GET.get('back', '')
+    back = request.POST.get('back') or request.GET.get('back', '')
+    is_partial = bool(request.GET.get('partial') or request.POST.get('partial'))
 
     errors = []
     if request.method == 'POST':
-        post_date = request.POST.get('post_date', '').strip()
+        post_date_str = request.POST.get('post_date', '').strip()
         description = request.POST.get('description', '').strip()
 
-        # Collect splits: fields named split_N_account, split_N_value, split_N_memo
+        # Collect splits: fields named split_N_account, split_N_value, split_N_memo, split_N_quantity, split_N_id
         split_data = []
         i = 0
         while True:
@@ -637,36 +651,49 @@ def transaction_edit(request, txn_id):
             value_str = request.POST.get(f'split_{i}_value', '').strip()
             memo = request.POST.get(f'split_{i}_memo', '').strip()
             qty_str = request.POST.get(f'split_{i}_quantity', '').strip()
-            split_data.append((account_id, value_str, memo, qty_str))
+            split_id_str = request.POST.get(f'split_{i}_id', '').strip()
+            split_data.append((split_id_str, account_id, value_str, memo, qty_str))
             i += 1
 
-        # Validate
-        if not post_date:
+        # Validate date
+        parsed_date = None
+        if not post_date_str:
             errors.append('Date is required.')
+        else:
+            try:
+                parsed_date = date_type.fromisoformat(post_date_str)
+            except ValueError:
+                errors.append('Invalid date.')
+
         if len(split_data) < 2:
             errors.append('A transaction needs at least two splits.')
 
         parsed_splits = []
         total = Decimal('0')
-        for idx, (account_id, value_str, memo, qty_str) in enumerate(split_data):
+        for idx, (split_id_str, account_id, value_str, memo, qty_str) in enumerate(split_data):
             try:
                 account = Account.objects.get(pk=account_id)
-            except Account.DoesNotExist:
+            except (Account.DoesNotExist, ValueError, TypeError):
                 errors.append(f'Split {idx+1}: invalid account.')
                 continue
+            if account.placeholder:
+                errors.append(f'Split {idx+1}: cannot post to placeholder account "{account.name}".')
+                continue
             try:
-                value = Decimal(value_str.replace(',', '.'))
-            except Exception:
+                value = _parse_finite_decimal(value_str)
+            except ValueError:
                 errors.append(f'Split {idx+1}: invalid amount "{value_str}".')
                 continue
             qty = None
             if qty_str:
                 try:
-                    qty = Decimal(qty_str.replace(',', '.'))
-                except Exception:
-                    pass
+                    qty = _parse_finite_decimal(qty_str)
+                except ValueError:
+                    errors.append(f'Split {idx+1}: invalid quantity "{qty_str}".')
+                    continue
+            split_id = int(split_id_str) if split_id_str.isdigit() else None
             total += value
-            parsed_splits.append((account, value, memo, qty))
+            parsed_splits.append((split_id, account, value, memo, qty))
 
         if not errors and total != Decimal('0'):
             errors.append(f'Splits are not balanced (sum = {total}). Debits must equal credits.')
@@ -675,24 +702,76 @@ def transaction_edit(request, txn_id):
             errors.append('This transaction cannot be edited because it contains reconciled splits.')
 
         if not errors:
-            from datetime import date as date_type
-            txn.post_date = date_type.fromisoformat(post_date)
-            txn.description = description
-            txn.save()
-            txn.splits.all().delete()
-            for account, value, memo, qty in parsed_splits:
-                quantity_num = qty
-                if quantity_num is None and account.commodity_mnemonic != txn.currency:
-                    rate = get_price(txn.currency, account.commodity_mnemonic, txn.post_date)
-                    if rate:
-                        quantity_num = value * rate
-                Split.objects.create(transaction=txn, account=account, value_num=value,
-                                     quantity_num=quantity_num, memo=memo)
-            messages.success(request, 'Transaction saved.')
-            if request.GET.get('partial') or request.POST.get('partial'):
-                from django.http import JsonResponse
-                return JsonResponse({'ok': True})
-            return redirect(back or 'dashboard')
+            with db_transaction.atomic():
+                existing_splits = list(txn.splits.select_related('account').all())
+                if any(sp.reconciled for sp in existing_splits):
+                    errors.append('This transaction cannot be edited because it contains reconciled splits.')
+                else:
+                    existing_by_id = {sp.pk: sp for sp in existing_splits}
+                    unmatched_existing = {sp.pk: sp for sp in existing_splits}
+                    kept_ids = set()
+
+                    txn.post_date = parsed_date
+                    txn.description = description
+                    txn.save(update_fields=['post_date', 'description'])
+
+                    for split_id, account, value, memo, qty in parsed_splits:
+                        existing = None
+                        if split_id is not None and split_id in existing_by_id and split_id not in kept_ids:
+                            existing = existing_by_id[split_id]
+                        elif split_id is None:
+                            for cand_id, cand in unmatched_existing.items():
+                                if cand.account_id == account.pk and cand.value_num == value:
+                                    existing = cand
+                                    break
+
+                        if account.commodity_mnemonic == txn.currency:
+                            quantity_num = None
+                        elif (
+                            is_partial
+                            and existing is not None
+                            and existing.account_id == account.pk
+                        ):
+                            if value == existing.value_num:
+                                quantity_num = qty if qty is not None else existing.quantity_num
+                            elif existing.quantity_num is not None and existing.value_num:
+                                quantity_num = (existing.quantity_num * (value / existing.value_num)).quantize(Decimal('0.000001'))
+                            else:
+                                rate = get_price(txn.currency, account.commodity_mnemonic, txn.post_date)
+                                quantity_num = value * rate if rate else None
+                        else:
+                            quantity_num = qty
+                            if quantity_num is None:
+                                rate = get_price(txn.currency, account.commodity_mnemonic, txn.post_date)
+                                if rate:
+                                    quantity_num = value * rate
+
+                        if existing is not None:
+                            existing.account = account
+                            existing.value_num = value
+                            existing.quantity_num = quantity_num
+                            existing.memo = memo
+                            existing.save(update_fields=['account', 'value_num', 'quantity_num', 'memo'])
+                            kept_ids.add(existing.pk)
+                            unmatched_existing.pop(existing.pk, None)
+                        else:
+                            Split.objects.create(
+                                transaction=txn,
+                                account=account,
+                                value_num=value,
+                                quantity_num=quantity_num,
+                                memo=memo,
+                            )
+
+                    removed_ids = [sp.pk for sp in existing_splits if sp.pk not in kept_ids]
+                    if removed_ids:
+                        txn.splits.filter(pk__in=removed_ids).delete()
+
+            if not errors:
+                messages.success(request, 'Transaction saved.')
+                if is_partial:
+                    return JsonResponse({'ok': True})
+                return redirect(back or 'dashboard')
 
     splits = list(txn.splits.select_related('account').all())
     account_currencies = {str(acc.id): acc.commodity_mnemonic for acc in all_accounts}
@@ -706,7 +785,7 @@ def transaction_edit(request, txn_id):
         'account_currencies': account_currencies,
         'txn_currency': txn.currency,
     }
-    if request.GET.get('partial') or request.POST.get('partial'):
+    if is_partial:
         return render(request, 'ledger/transaction_edit_partial.html', ctx)
     return render(request, 'ledger/transaction_edit.html', ctx)
 
@@ -717,6 +796,8 @@ def transaction_edit(request, txn_id):
 
 @login_required
 def transaction_new(request, account_id):
+    from datetime import date as date_type
+
     account = get_object_or_404(Account, pk=account_id)
     prefs = UserPreferences.for_user(request.user)
     accts_qs = Account.objects if prefs.show_hidden_accounts else Account.objects.filter(hidden=False)
@@ -725,7 +806,6 @@ def transaction_new(request, account_id):
     errors = []
 
     if request.method == 'POST':
-        from datetime import date as date_type
         post_date_str = request.POST.get('post_date', '').strip()
         description = request.POST.get('description', '').strip()
         mode = request.POST.get('mode', 'simple')
@@ -737,13 +817,15 @@ def transaction_new(request, account_id):
             post_date = None
 
         if mode == 'simple' and post_date and not errors:
+            if account.placeholder:
+                errors.append(f'Cannot post to placeholder account "{account.name}".')
             to_account_id = request.POST.get('to_account', '').strip()
             debit_str = request.POST.get('debit', '').strip() or '0'
             credit_str = request.POST.get('credit', '').strip() or '0'
             memo = request.POST.get('memo', '').strip()
             try:
-                amount = Decimal(debit_str.replace(',', '.')) - Decimal(credit_str.replace(',', '.'))
-            except Exception:
+                amount = _parse_finite_decimal(debit_str) - _parse_finite_decimal(credit_str)
+            except ValueError:
                 errors.append('Invalid amount.')
                 amount = Decimal('0')
             if not to_account_id:
@@ -753,35 +835,45 @@ def transaction_new(request, account_id):
             if not errors:
                 try:
                     to_account = Account.objects.get(pk=to_account_id)
-                    # Cross-currency: compute or accept explicit quantity for the to-account
+                except (Account.DoesNotExist, ValueError, TypeError):
+                    errors.append('Invalid destination account.')
+                    to_account = None
+
+                if to_account is not None:
+                    if to_account.pk == account.pk:
+                        errors.append('Destination account must be different from the current account.')
+                    elif to_account.placeholder:
+                        errors.append(f'Cannot post to placeholder account "{to_account.name}".')
+
+                to_quantity = None
+                if not errors and to_account is not None:
                     from_ccy = account.commodity_mnemonic
                     to_ccy = to_account.commodity_mnemonic
-                    to_quantity = None
                     if from_ccy != to_ccy:
                         to_qty_str = request.POST.get('to_quantity', '').strip()
                         if to_qty_str:
                             try:
-                                to_quantity = Decimal(to_qty_str.replace(',', '.'))
-                            except Exception:
-                                pass
-                        if to_quantity is None:
+                                to_quantity = _parse_finite_decimal(to_qty_str)
+                            except ValueError:
+                                errors.append('Invalid converted quantity.')
+                        if not errors and to_quantity is None:
                             rate = get_price(from_ccy, to_ccy, post_date)
                             if rate:
                                 to_quantity = -amount * rate
-                    txn = Transaction.objects.create(
-                        post_date=post_date, description=description,
-                        currency=account.commodity_mnemonic,
-                    )
-                    Split.objects.create(transaction=txn, account=account, value_num=amount, memo=memo)
-                    Split.objects.create(transaction=txn, account=to_account, value_num=-amount,
-                                         quantity_num=to_quantity)
+
+                if not errors and to_account is not None:
+                    with db_transaction.atomic():
+                        txn = Transaction.objects.create(
+                            post_date=post_date, description=description,
+                            currency=account.commodity_mnemonic,
+                        )
+                        Split.objects.create(transaction=txn, account=account, value_num=amount, memo=memo)
+                        Split.objects.create(transaction=txn, account=to_account, value_num=-amount,
+                                             quantity_num=to_quantity)
                     request.session['last_txn_date'] = post_date_str
                     if request.GET.get('partial') or request.POST.get('partial'):
-                        from django.http import JsonResponse
                         return JsonResponse({'ok': True})
                     return redirect('account_register', account_id=account_id)
-                except Account.DoesNotExist:
-                    errors.append('Invalid destination account.')
 
         elif mode == 'multi' and post_date and not errors:
             split_data = []
@@ -800,37 +892,41 @@ def transaction_new(request, account_id):
             for idx, (a_id, value_str, memo) in enumerate(split_data):
                 try:
                     acc = Account.objects.get(pk=a_id)
-                except Account.DoesNotExist:
-                    errors.append(f'Split {idx+1}: invalid account.'); continue
+                except (Account.DoesNotExist, ValueError, TypeError):
+                    errors.append(f'Split {idx+1}: invalid account.')
+                    continue
+                if acc.placeholder:
+                    errors.append(f'Split {idx+1}: cannot post to placeholder account "{acc.name}".')
+                    continue
                 try:
-                    value = Decimal(value_str.replace(',', '.'))
-                except Exception:
-                    errors.append(f'Split {idx+1}: invalid amount.'); continue
+                    value = _parse_finite_decimal(value_str)
+                except ValueError:
+                    errors.append(f'Split {idx+1}: invalid amount.')
+                    continue
                 total += value
                 parsed_splits.append((acc, value, memo))
             if not errors and total != Decimal('0'):
                 errors.append(f'Splits not balanced (sum = {total}).')
             if not errors:
-                txn = Transaction.objects.create(
-                    post_date=post_date, description=description,
-                    currency=account.commodity_mnemonic,
-                )
-                txn_ccy = account.commodity_mnemonic
-                for acc, value, memo in parsed_splits:
-                    quantity_num = None
-                    if acc.commodity_mnemonic != txn_ccy:
-                        rate = get_price(txn_ccy, acc.commodity_mnemonic, post_date)
-                        if rate:
-                            quantity_num = value * rate
-                    Split.objects.create(transaction=txn, account=acc, value_num=value,
-                                         quantity_num=quantity_num, memo=memo)
+                with db_transaction.atomic():
+                    txn = Transaction.objects.create(
+                        post_date=post_date, description=description,
+                        currency=account.commodity_mnemonic,
+                    )
+                    txn_ccy = account.commodity_mnemonic
+                    for acc, value, memo in parsed_splits:
+                        quantity_num = None
+                        if acc.commodity_mnemonic != txn_ccy:
+                            rate = get_price(txn_ccy, acc.commodity_mnemonic, post_date)
+                            if rate:
+                                quantity_num = value * rate
+                        Split.objects.create(transaction=txn, account=acc, value_num=value,
+                                             quantity_num=quantity_num, memo=memo)
                 request.session['last_txn_date'] = post_date_str
                 if request.GET.get('partial') or request.POST.get('partial'):
-                    from django.http import JsonResponse
                     return JsonResponse({'ok': True})
                 return redirect('account_register', account_id=account_id)
 
-    from datetime import date as date_type
     default_date = request.session.get('last_txn_date') or date_type.today().isoformat()
     ctx = {
         'account': account,
@@ -839,8 +935,6 @@ def transaction_new(request, account_id):
         'errors': errors,
         'default_date': default_date,
     }
-    if request.GET.get('partial') or request.POST.get('partial'):
-        return render(request, 'ledger/transaction_new_partial.html', ctx)
     return render(request, 'ledger/transaction_new_partial.html', ctx)
 
 
@@ -1636,9 +1730,19 @@ def _save_account(request, acct):
     if parent_id:
         try:
             parent = Account.objects.get(pk=parent_id)
-            if acct and parent.pk == acct.pk:
-                errors.append('An account cannot be its own parent.')
-        except Account.DoesNotExist:
+            if acct:
+                if parent.pk == acct.pk:
+                    errors.append('An account cannot be its own parent.')
+                else:
+                    cur = parent
+                    visited = set()
+                    while cur is not None and cur.pk not in visited:
+                        visited.add(cur.pk)
+                        if cur.pk == acct.pk:
+                            errors.append('Cannot set a descendant account as parent (would create a cycle).')
+                            break
+                        cur = cur.parent
+        except (Account.DoesNotExist, ValueError, TypeError):
             errors.append('Selected parent account does not exist.')
 
     account_type = request.POST.get('account_type', '').strip()

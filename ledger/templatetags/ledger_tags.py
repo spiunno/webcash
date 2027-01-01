@@ -87,6 +87,27 @@ def num_for_acct(value, base_prefs, account):
 
 
 @register.filter
+def edit_abs_dec(value):
+    """Format abs(value) for edit form inputs without truncating >2 decimal places."""
+    if value is None:
+        return ''
+    try:
+        v = abs(Decimal(str(value)))
+    except Exception:
+        return value
+    if not v.is_finite():
+        return ''
+    s = format(v, 'f')
+    if '.' in s:
+        int_part, frac_part = s.split('.', 1)
+        frac_part = frac_part.rstrip('0')
+        if len(frac_part) < 2:
+            frac_part = frac_part.ljust(2, '0')
+        return f'{int_part}.{frac_part}'
+    return f'{s}.00'
+
+
+@register.filter
 def udate(value, prefs):
     """Format a date using the user's date_format preference.
     Usage: {{ value|udate:prefs }}
