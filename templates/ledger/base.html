@@ -1,6 +1,7 @@
 {% load static %}
 <!DOCTYPE html>
 <html lang="{{ prefs.language|default:'en' }}"
+      data-date-format="{{ prefs.date_format|default:'%Y-%m-%d' }}"
       style="--accent:{{ prefs.safe_accent_color|default:'#4a9238' }};">
 <head>
   <meta charset="UTF-8">
@@ -41,11 +42,12 @@
       <button class="menu-btn">Edit</button>
       <div class="menu-dropdown">
         <div class="menu-label">Accounts</div>
+        <a href="{% url 'accounts_overview' %}">All Accounts</a>
         <a href="{% url 'account_new' %}">New Account</a>
         <div class="menu-sep"></div>
-        <div class="menu-label">Transactions</div>
-        <a href="/admin/ledger/transaction/add/">New Transaction</a>
-        <a href="/admin/ledger/transaction/">All Transactions</a>
+        <div class="menu-label">Preferences</div>
+        <a href="{% url 'preferences' %}">Display Preferences</a>
+        <a href="{% url 'price_list' %}">Price Database</a>
       </div>
     </div>
 
@@ -227,12 +229,32 @@
 (function () {
   const MONTHS = ['January','February','March','April','May','June',
                   'July','August','September','October','November','December'];
+  const SHORT_MONTHS = ['Jan','Feb','Mar','Apr','May','Jun',
+                        'Jul','Aug','Sep','Oct','Nov','Dec'];
   const DAYS   = ['Mo','Tu','We','Th','Fr','Sa','Su'];
+  const DATE_FMT = document.documentElement.dataset.dateFormat || '%Y-%m-%d';
+
+  const PLACEHOLDER_BY_FMT = {
+    '%Y-%m-%d': 'yyyy-mm-dd',
+    '%d/%m/%Y': 'dd/mm/yyyy',
+    '%m/%d/%Y': 'mm/dd/yyyy',
+    '%d.%m.%Y': 'dd.mm.yyyy',
+    '%d %b %Y': 'dd Mon yyyy',
+  };
+
+  function isValidYmd(y, m, d) {
+    if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return false;
+    if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+    const dt = new Date(y, m - 1, d);
+    return dt.getFullYear() === y && dt.getMonth() === m - 1 && dt.getDate() === d;
+  }
 
   function parseIso(v) {
     if (!v) return null;
     const parts = v.split('-').map(Number);
-    return parts.length === 3 ? {y: parts[0], m: parts[1], d: parts[2]} : null;
+    return parts.length === 3 && isValidYmd(parts[0], parts[1], parts[2])
+      ? {y: parts[0], m: parts[1], d: parts[2]}
+      : null;
   }
 
   function toIso(y, m, d) {
@@ -242,12 +264,46 @@
   function toDisplay(isoStr) {
     const p = parseIso(isoStr);
     if (!p) return '';
-    return `${String(p.d).padStart(2,'0')}/${String(p.m).padStart(2,'0')}/${p.y}`;
+    const dd = String(p.d).padStart(2, '0');
+    const mm = String(p.m).padStart(2, '0');
+    switch (DATE_FMT) {
+      case '%d/%m/%Y': return `${dd}/${mm}/${p.y}`;
+      case '%m/%d/%Y': return `${mm}/${dd}/${p.y}`;
+      case '%d.%m.%Y': return `${dd}.${mm}.${p.y}`;
+      case '%d %b %Y': return `${dd} ${SHORT_MONTHS[p.m - 1]} ${p.y}`;
+      case '%Y-%m-%d':
+      default:         return `${p.y}-${mm}-${dd}`;
+    }
   }
 
   function parseDisplay(str) {
-    const m = str.match(/^(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{4})$/);
-    return m ? {y: parseInt(m[3]), m: parseInt(m[2]), d: parseInt(m[1])} : null;
+    const s = (str || '').trim();
+    if (!s) return null;
+
+    // ISO YYYY-MM-DD is always accepted
+    const isoM = s.match(/^(\d{4})[\-\/\.](\d{1,2})[\-\/\.](\d{1,2})$/);
+    if (isoM) {
+      const y = parseInt(isoM[1], 10), m = parseInt(isoM[2], 10), d = parseInt(isoM[3], 10);
+      return isValidYmd(y, m, d) ? {y, m, d} : null;
+    }
+
+    // DD Mon YYYY
+    const monM = s.match(/^(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})$/);
+    if (monM) {
+      const d = parseInt(monM[1], 10);
+      const mIdx = SHORT_MONTHS.findIndex(x => x.toLowerCase() === monM[2].toLowerCase());
+      const y = parseInt(monM[3], 10);
+      return mIdx >= 0 && isValidYmd(y, mIdx + 1, d) ? {y, m: mIdx + 1, d} : null;
+    }
+
+    // Numeric D/M/Y or M/D/Y depending on preference
+    const numM = s.match(/^(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{4})$/);
+    if (numM) {
+      const a = parseInt(numM[1], 10), b = parseInt(numM[2], 10), y = parseInt(numM[3], 10);
+      const [m, d] = DATE_FMT === '%m/%d/%Y' ? [a, b] : [b, a];
+      return isValidYmd(y, m, d) ? {y, m, d} : null;
+    }
+    return null;
   }
 
   function initDatepicker(native) {
@@ -260,7 +316,7 @@
     // Display input
     const disp = document.createElement('input');
     disp.type = 'text';
-    disp.placeholder = 'dd/mm/yyyy';
+    disp.placeholder = PLACEHOLDER_BY_FMT[DATE_FMT] || 'yyyy-mm-dd';
     disp.autocomplete = 'off';
     disp.className = native.className;
     if (native.style.cssText) disp.style.cssText = native.style.cssText;

@@ -15,29 +15,42 @@ window.CURRENT_TAB = {id:'saved-reports', label:'Saved Reports', url:'{% url "sa
 </div>
 
 <script>
-const CFG_KEY   = 'webcash_nw_configs_v1';
-const RPT_URL   = '{% url "networth_report" %}';
+const REPORT_STORES = [
+  { key: 'webcash_nw_configs_v1',      kind: 'networth', label: 'Net Worth', rptUrl: '{% url "networth_report" %}' },
+  { key: 'webcash_income_configs_v1',  kind: 'income',   label: 'Income',    rptUrl: '{% url "income_report" %}' },
+  { key: 'webcash_expense_configs_v1', kind: 'expense',  label: 'Expense',   rptUrl: '{% url "expense_report" %}' },
+];
 
 const STEP_LABELS = {
   day:'Daily', week:'Weekly', '2week':'Bi-weekly',
   month:'Monthly', quarter:'Quarterly', halfyear:'Half-yearly', year:'Yearly',
 };
 
-function getSavedConfigs() {
-  try { return JSON.parse(localStorage.getItem(CFG_KEY)) || []; }
+function readStore(key) {
+  try { return JSON.parse(localStorage.getItem(key)) || []; }
   catch { return []; }
 }
 
-function saveSavedConfigs(configs) {
-  localStorage.setItem(CFG_KEY, JSON.stringify(configs));
+function writeStore(key, configs) {
+  localStorage.setItem(key, JSON.stringify(configs));
+}
+
+function getAllSavedConfigs() {
+  const all = [];
+  REPORT_STORES.forEach(store => {
+    readStore(store.key).forEach(cfg => {
+      all.push({ ...cfg, _store: store });
+    });
+  });
+  return all;
 }
 
 function cfgSummary(p) {
-  const start = p.startPreset ? presetLabel(p.startPreset) : p.startDate;
-  const end   = p.endPreset   ? presetLabel(p.endPreset)   : p.endDate;
-  const step  = STEP_LABELS[p.step] || p.step;
+  const start = p.startPreset ? presetLabel(p.startPreset) : (p.startDate || '');
+  const end   = p.endPreset   ? presetLabel(p.endPreset)   : (p.endDate || '');
+  const step  = STEP_LABELS[p.step] || p.step || '';
   const n     = (p.accountIds || []).length;
-  return `${start} → ${end} · ${step} · ${p.currency} · ${n} account${n!==1?'s':''}`;
+  return `${start} → ${end} · ${step} · ${p.currency || 'EUR'} · ${n} account${n!==1?'s':''}`;
 }
 
 function presetLabel(p) {
@@ -52,62 +65,79 @@ function presetLabel(p) {
   return map[p] || p;
 }
 
-function togglePin(id) {
-  const configs = getSavedConfigs();
+function togglePin(storeKey, id) {
+  const configs = readStore(storeKey);
   const idx = configs.findIndex(c => c.id === id);
   if (idx === -1) return;
   configs[idx].pinned = !configs[idx].pinned;
-  saveSavedConfigs(configs);
+  writeStore(storeKey, configs);
   render();
-}
-
-function render() {
-  const configs = getSavedConfigs();
-  const el = document.getElementById('sr-list');
-
-  if (!configs.length) {
-    el.innerHTML = `<p class="sr-empty">No saved reports yet. Configure and save a report from the <a href="${RPT_URL}">Net Worth Chart</a> page.</p>`;
-    return;
-  }
-
-  el.innerHTML = configs.map((c, idx) => `
-    <div class="sr-row" data-sr-idx="${idx}">
-      <div class="sr-info">
-        <div class="sr-name">${escHtml(c.name)}</div>
-        <div class="sr-summary">${escHtml(cfgSummary(c.params || {}))}</div>
-        <div class="sr-meta">Saved ${escHtml(c.savedAt)}</div>
-      </div>
-      <div class="sr-actions">
-        <a class="btn-sm" href="${RPT_URL}?load=${encodeURIComponent(c.id)}&run=1">▶ Open</a>
-        <a class="btn-sm" href="${RPT_URL}?load=${encodeURIComponent(c.id)}">✎ Edit</a>
-        <button class="btn-sm" data-action="pin" data-id="${escHtml(c.id)}" title="${c.pinned ? 'Remove from dashboard' : 'Pin to dashboard'}">${c.pinned ? '📌 Pinned' : '☆ Pin'}</button>
-        <button class="btn-sm btn-sm-del" data-action="delete" data-id="${escHtml(c.id)}">✕ Delete</button>
-      </div>
-    </div>
-    ${idx < configs.length-1 ? '<hr class="sr-divider">' : ''}
-  `).join('');
 }
 
 function escHtml(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
-function confirmDelete(id) {
-  const cfg = getSavedConfigs().find(c => c.id === id);
+function render() {
+  const configs = getAllSavedConfigs();
+  const el = document.getElementById('sr-list');
+
+  if (!configs.length) {
+    el.innerHTML = `<p class="sr-empty">No saved reports yet. Configure and save a report from the <a href="${REPORT_STORES[0].rptUrl}">Net Worth</a>, <a href="${REPORT_STORES[1].rptUrl}">Income</a>, or <a href="${REPORT_STORES[2].rptUrl}">Expense</a> chart pages.</p>`;
+    return;
+  }
+
+  el.innerHTML = configs.map((c, idx) => `
+    <div class="sr-row" data-sr-idx="${idx}">
+      <div class="sr-info">
+        <div class="sr-name">
+          ${escHtml(c.name)}
+          <span class="sr-kind-badge">${escHtml(c._store.label)}</span>
+        </div>
+        <div class="sr-summary">${escHtml(cfgSummary(c.params || {}))}</div>
+        <div class="sr-meta">Saved ${escHtml(c.savedAt)}</div>
+      </div>
+      <div class="sr-actions">
+        <a class="btn-sm" href="${c._store.rptUrl}?load=${encodeURIComponent(c.id)}&run=1">▶ Open</a>
+        <a class="btn-sm" href="${c._store.rptUrl}?load=${encodeURIComponent(c.id)}">✎ Edit</a>
+        <button class="btn-sm" data-action="pin" data-key="${escHtml(c._store.key)}" data-id="${escHtml(c.id)}" title="${c.pinned ? 'Remove from dashboard' : 'Pin to dashboard'}">${c.pinned ? '📌 Pinned' : '☆ Pin'}</button>
+        <button class="btn-sm btn-sm-del" data-action="delete" data-key="${escHtml(c._store.key)}" data-id="${escHtml(c.id)}">✕ Delete</button>
+      </div>
+    </div>
+    ${idx < configs.length-1 ? '<hr class="sr-divider">' : ''}
+  `).join('');
+}
+
+function confirmDelete(storeKey, id) {
+  const cfg = readStore(storeKey).find(c => c.id === id);
   if (!cfg) return;
   if (!confirm(`Delete "${cfg.name}"?`)) return;
-  saveSavedConfigs(getSavedConfigs().filter(c => c.id !== id));
+  writeStore(storeKey, readStore(storeKey).filter(c => c.id !== id));
   render();
 }
 
 document.getElementById('sr-list').addEventListener('click', e => {
   const btn = e.target.closest('button[data-action]');
   if (!btn) return;
+  const key = btn.dataset.key;
   const id = btn.dataset.id;
-  if (btn.dataset.action === 'pin') togglePin(id);
-  else if (btn.dataset.action === 'delete') confirmDelete(id);
+  if (btn.dataset.action === 'pin') togglePin(key, id);
+  else if (btn.dataset.action === 'delete') confirmDelete(key, id);
 });
 
 render();
 </script>
+<style>
+.sr-kind-badge {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 7px;
+  font-size: .72rem;
+  font-weight: 500;
+  border-radius: 999px;
+  background: rgba(127, 143, 164, 0.16);
+  color: #5c6c80;
+  vertical-align: middle;
+}
+</style>
 {% endblock %}
