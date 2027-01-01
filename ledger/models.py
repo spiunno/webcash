@@ -73,7 +73,7 @@ class Account(models.Model):
     guid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
     name = models.CharField(max_length=255)
     code = models.CharField(max_length=32, blank=True)
-    account_type = models.CharField(max_length=20, choices=TYPE_CHOICES)
+    account_type = models.CharField(max_length=20, choices=TYPE_CHOICES, db_index=True)
     commodity_namespace = models.CharField(max_length=20, choices=NAMESPACE_CHOICES, default=NAMESPACE_CURRENCY)
     commodity_mnemonic = models.CharField(max_length=32, default='EUR')
     smallest_fraction = models.IntegerField(default=100)
@@ -120,7 +120,7 @@ class Account(models.Model):
 
 class Transaction(models.Model):
     guid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
-    post_date = models.DateField()
+    post_date = models.DateField(db_index=True)
     enter_date = models.DateTimeField(auto_now_add=True)
     description = models.CharField(max_length=2048, blank=True)
     notes = models.TextField(blank=True)
@@ -146,7 +146,7 @@ class Split(models.Model):
     value_num = models.DecimalField(max_digits=18, decimal_places=4)
     # quantity_num: amount in the account's native commodity (None = same as value_num)
     quantity_num = models.DecimalField(max_digits=18, decimal_places=6, null=True, blank=True)
-    reconciled = models.BooleanField(default=False)
+    reconciled = models.BooleanField(default=False, db_index=True)
     reconcile_date = models.DateField(null=True, blank=True)
     confirmed = models.BooleanField(default=False)
 
