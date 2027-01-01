@@ -117,6 +117,7 @@ if _csrf_trusted_origins:
 
 if not DEBUG:
     SECURE_SSL_REDIRECT = _env_bool('SECURE_SSL_REDIRECT', True)
+    SECURE_REDIRECT_EXEMPT = [r'^health/?$']
     SESSION_COOKIE_SECURE = _env_bool('SESSION_COOKIE_SECURE', True)
     CSRF_COOKIE_SECURE = _env_bool('CSRF_COOKIE_SECURE', True)
     SECURE_HSTS_SECONDS = int(os.environ.get('SECURE_HSTS_SECONDS', '31536000'))

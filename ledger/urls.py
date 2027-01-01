@@ -1,8 +1,9 @@
-from django.urls import path
+from django.urls import path, re_path
 from . import views
 
 urlpatterns = [
     path('', views.dashboard, name='dashboard'),
+    re_path(r'^health/?$', views.health_check, name='health'),
     path('login/', views.login_view, name='login'),
     path('logout/', views.logout_view, name='logout'),
     path('account/<int:account_id>/', views.account_register, name='account_register'),

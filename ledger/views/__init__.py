@@ -4,6 +4,7 @@ from .accounts import account_edit, account_new, accounts_overview
 from .auth import login_view, logout_view
 from .common import _MAX_UPLOAD_BYTES, _make_throttled_progress_cb, _parse_finite_decimal, _safe_redirect_url
 from .dashboard import dashboard
+from .health import health_check
 from .imports import (
     _run_background_import,
     import_amex,
@@ -60,6 +61,7 @@ __all__ = [
     'exchange_rate_api',
     'expense_report',
     'expense_report_data',
+    'health_check',
     'import_amex',
     'import_cedolino',
     'import_fineco',
