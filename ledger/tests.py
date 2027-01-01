@@ -1026,3 +1026,118 @@ class AuthRedirectSsrfXmlSecurityTests(TestCase):
             self.assertEqual(resp.status_code, 200)
             self.assertContains(resp, 'chart.umd.min.js')
             self.assertNotContains(resp, 'cdn.jsdelivr.net')
+
+
+class ReconciliationSecurityAndBalanceTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user('recuser', password='testpassword123')
+        self.client.force_login(self.user)
+        self.bank = Account.objects.create(name='Bank', account_type=Account.BANK)
+        self.sub_bank = Account.objects.create(name='Savings Sub', account_type=Account.BANK, parent=self.bank)
+        self.other_bank = Account.objects.create(name='Other Bank', account_type=Account.BANK)
+        self.income = Account.objects.create(name='Salary', account_type=Account.INCOME)
+
+        # Already-reconciled opening split on self.bank: +100
+        t0 = Transaction.objects.create(post_date=date(2026, 1, 1), description='Opening')
+        self.s_open = Split.objects.create(
+            transaction=t0, account=self.bank, value_num=Decimal('100.00'),
+            reconciled=True, reconcile_date=date(2026, 1, 1), confirmed=True,
+        )
+        Split.objects.create(transaction=t0, account=self.income, value_num=Decimal('-100.00'))
+
+        # Unreconciled split on self.bank on 2026-01-15: +50
+        t1 = Transaction.objects.create(post_date=date(2026, 1, 15), description='Deposit')
+        self.s_bank = Split.objects.create(transaction=t1, account=self.bank, value_num=Decimal('50.00'))
+        Split.objects.create(transaction=t1, account=self.income, value_num=Decimal('-50.00'))
+
+        # Unreconciled split on self.sub_bank on 2026-01-16: +25
+        t2 = Transaction.objects.create(post_date=date(2026, 1, 16), description='Sub Deposit')
+        self.s_sub = Split.objects.create(transaction=t2, account=self.sub_bank, value_num=Decimal('25.00'))
+        Split.objects.create(transaction=t2, account=self.income, value_num=Decimal('-25.00'))
+
+        # Unreconciled split on self.other_bank on 2026-01-15: +50
+        t3 = Transaction.objects.create(post_date=date(2026, 1, 15), description='Other Deposit')
+        self.s_other = Split.objects.create(transaction=t3, account=self.other_bank, value_num=Decimal('50.00'))
+        Split.objects.create(transaction=t3, account=self.income, value_num=Decimal('-50.00'))
+
+        # Future split on self.bank after statement_date (2026-02-05): +50
+        t4 = Transaction.objects.create(post_date=date(2026, 2, 5), description='Later Deposit')
+        self.s_future = Split.objects.create(transaction=t4, account=self.bank, value_num=Decimal('50.00'))
+        Split.objects.create(transaction=t4, account=self.income, value_num=Decimal('-50.00'))
+
+    def _start(self, ending_balance, statement_date='2026-01-31', include_subaccounts=False):
+        data = {'statement_date': statement_date, 'ending_balance': ending_balance}
+        if include_subaccounts:
+            data['include_subaccounts'] = 'on'
+        return self.client.post(f'/account/{self.bank.pk}/reconcile/start/', data)
+
+    def test_reconcile_start_rejects_non_finite_balance(self):
+        resp = self._start('NaN')
+        self.assertRedirects(resp, f'/account/{self.bank.pk}/')
+        self.assertNotIn(f'reconcile_{self.bank.pk}', self.client.session)
+
+    def test_reconcile_done_rejects_foreign_account_split(self):
+        self._start('150.00')
+        resp = self.client.post(
+            f'/account/{self.bank.pk}/reconcile/done/',
+            {'selected_splits': [str(self.s_other.pk)]},
+        )
+        self.assertRedirects(resp, f'/account/{self.bank.pk}/reconcile/')
+        self.s_other.refresh_from_db()
+        self.assertFalse(self.s_other.reconciled)
+
+    def test_reconcile_done_rejects_future_split(self):
+        self._start('150.00', statement_date='2026-01-31')
+        resp = self.client.post(
+            f'/account/{self.bank.pk}/reconcile/done/',
+            {'selected_splits': [str(self.s_future.pk)]},
+        )
+        self.assertRedirects(resp, f'/account/{self.bank.pk}/reconcile/')
+        self.s_future.refresh_from_db()
+        self.assertFalse(self.s_future.reconciled)
+
+    def test_reconcile_done_rejects_non_integer_split_id(self):
+        self._start('150.00')
+        resp = self.client.post(
+            f'/account/{self.bank.pk}/reconcile/done/',
+            {'selected_splits': ['not-an-id']},
+        )
+        self.assertRedirects(resp, f'/account/{self.bank.pk}/reconcile/')
+        self.s_bank.refresh_from_db()
+        self.assertFalse(self.s_bank.reconciled)
+
+    def test_reconcile_done_rejects_nonzero_difference_server_side(self):
+        self._start('200.00')  # starting 100 + s_bank 50 = 150 != 200
+        resp = self.client.post(
+            f'/account/{self.bank.pk}/reconcile/done/',
+            {'selected_splits': [str(self.s_bank.pk)]},
+        )
+        self.assertRedirects(resp, f'/account/{self.bank.pk}/reconcile/')
+        self.s_bank.refresh_from_db()
+        self.assertFalse(self.s_bank.reconciled)
+        self.assertIn(f'reconcile_{self.bank.pk}', self.client.session)
+
+    def test_reconcile_done_succeeds_when_balanced(self):
+        self._start('150.00')  # starting 100 + s_bank 50 = 150
+        resp = self.client.post(
+            f'/account/{self.bank.pk}/reconcile/done/',
+            {'selected_splits': [str(self.s_bank.pk)]},
+        )
+        self.assertRedirects(resp, f'/account/{self.bank.pk}/')
+        self.s_bank.refresh_from_db()
+        self.assertTrue(self.s_bank.reconciled)
+        self.assertTrue(self.s_bank.confirmed)
+        self.assertEqual(self.s_bank.reconcile_date, date(2026, 1, 31))
+        self.assertNotIn(f'reconcile_{self.bank.pk}', self.client.session)
+
+    def test_reconcile_done_supports_subaccounts_when_enabled(self):
+        self._start('175.00', include_subaccounts=True)  # 100 + 50 + 25 = 175
+        resp = self.client.post(
+            f'/account/{self.bank.pk}/reconcile/done/',
+            {'selected_splits': [str(self.s_bank.pk), str(self.s_sub.pk)]},
+        )
+        self.assertRedirects(resp, f'/account/{self.bank.pk}/')
+        self.s_bank.refresh_from_db()
+        self.s_sub.refresh_from_db()
+        self.assertTrue(self.s_bank.reconciled)
+        self.assertTrue(self.s_sub.reconciled)
