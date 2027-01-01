@@ -14,16 +14,16 @@ window.CURRENT_TAB = {id:'prices', label:'Prices', url:'{% url "price_list" %}',
         Currency rates from the
         <a href="https://www.ecb.europa.eu" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">European Central Bank</a>
         via <a href="https://www.frankfurter.app" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">frankfurter.app</a>.
-        Security prices (stocks, funds) must be entered manually.
+        Security prices (stocks, bonds, funds) can be added manually below; securities without a manual price fall back to their latest transaction price.
       </div>
     </div>
     <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
       <label style="font-size:.82rem;color:var(--text-muted);">Base</label>
       <select id="base-sel" style="padding:5px 8px;border:1px solid var(--border);border-radius:4px;font-size:.84rem;">
-        <option value="EUR">EUR</option>
-        <option value="USD">USD</option>
-        <option value="GBP">GBP</option>
-        <option value="CHF">CHF</option>
+        <option value="EUR" {% if base_currency == 'EUR' %}selected{% endif %}>EUR</option>
+        <option value="USD" {% if base_currency == 'USD' %}selected{% endif %}>USD</option>
+        <option value="GBP" {% if base_currency == 'GBP' %}selected{% endif %}>GBP</option>
+        <option value="CHF" {% if base_currency == 'CHF' %}selected{% endif %}>CHF</option>
       </select>
       <select id="days-sel" style="padding:5px 8px;border:1px solid var(--border);border-radius:4px;font-size:.84rem;">
         <option value="30">Last 30 days</option>
@@ -38,6 +38,79 @@ window.CURRENT_TAB = {id:'prices', label:'Prices', url:'{% url "price_list" %}',
   </div>
 </div>
 
+<!-- ── Add / Update Manual Price ──────────────────────────────────── -->
+<div class="card" style="margin-bottom:16px;" id="manual-price-card">
+  <div style="font-weight:700;font-size:.9rem;margin-bottom:12px;">Add / Update Manual Price</div>
+  <form method="post" action="{% url 'price_add' %}" id="manual-price-form"
+        style="display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;align-items:end;">
+    {% csrf_token %}
+    <div>
+      <label for="mp-commodity" style="display:block;font-size:.76rem;color:var(--text-muted);margin-bottom:4px;">Commodity / Ticker</label>
+      <input id="mp-commodity" name="commodity_mnemonic" type="text" list="known-commodities"
+             maxlength="32" required placeholder="e.g. ENEL.MI"
+             style="width:100%;padding:6px 8px;border:1px solid var(--border);border-radius:4px;font-size:.84rem;">
+      <datalist id="known-commodities">
+        {% for c in known_commodities %}
+        <option value="{{ c }}"></option>
+        {% endfor %}
+      </datalist>
+    </div>
+    <div>
+      <label for="mp-currency" style="display:block;font-size:.76rem;color:var(--text-muted);margin-bottom:4px;">Priced in</label>
+      <select id="mp-currency" name="currency"
+              style="width:100%;padding:6px 8px;border:1px solid var(--border);border-radius:4px;font-size:.84rem;">
+        {% for code, label in currencies %}
+        <option value="{{ code }}" {% if code == base_currency %}selected{% endif %}>{{ code }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div>
+      <label for="mp-value" style="display:block;font-size:.76rem;color:var(--text-muted);margin-bottom:4px;">Unit Price</label>
+      <input id="mp-value" name="value_num" type="text" inputmode="decimal" required
+             placeholder="e.g. 6.85"
+             style="width:100%;padding:6px 8px;border:1px solid var(--border);border-radius:4px;font-size:.84rem;">
+    </div>
+    <div>
+      <label for="mp-date" style="display:block;font-size:.76rem;color:var(--text-muted);margin-bottom:4px;">Date</label>
+      <input id="mp-date" name="date" type="date" value="{{ today }}" required
+             style="width:100%;padding:6px 8px;border:1px solid var(--border);border-radius:4px;font-size:.84rem;">
+    </div>
+    <div>
+      <label for="mp-namespace" style="display:block;font-size:.76rem;color:var(--text-muted);margin-bottom:4px;">Type</label>
+      <select id="mp-namespace" name="commodity_namespace"
+              style="width:100%;padding:6px 8px;border:1px solid var(--border);border-radius:4px;font-size:.84rem;">
+        <option value="SECURITY">Security</option>
+        <option value="CURRENCY">Currency</option>
+      </select>
+    </div>
+    <div>
+      <button type="submit" class="btn btn-primary" style="width:100%;padding:7px 14px;font-size:.84rem;">
+        Save Price
+      </button>
+    </div>
+  </form>
+
+  {% if unpriced_commodities %}
+  <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
+    <div style="font-size:.78rem;color:var(--text-muted);margin-bottom:8px;">
+      Commodities in your accounts without a stored price (click to pre-fill):
+    </div>
+    <div id="unpriced-pills" style="display:flex;flex-wrap:wrap;gap:6px;">
+      {% for item in unpriced_commodities %}
+      <button type="button" class="btn-sm js-prefill-price"
+              data-commodity="{{ item.mnemonic }}"
+              data-currency="{{ base_currency }}"
+              data-namespace="{{ item.namespace }}"
+              data-value="{{ item.implied_price }}"
+              title="{% if item.implied_price %}Last trade price: {{ item.implied_price }} {{ base_currency }}{% else %}No trade price found{% endif %}">
+        {{ item.mnemonic }}{% if item.implied_price %} <span style="opacity:.7">({{ item.implied_price }})</span>{% endif %}
+      </button>
+      {% endfor %}
+    </div>
+  </div>
+  {% endif %}
+</div>
+
 <div class="card" style="padding:0;overflow:hidden;">
   {% if rows %}
   <table>
@@ -48,6 +121,7 @@ window.CURRENT_TAB = {id:'prices', label:'Prices', url:'{% url "price_list" %}',
         <th>Latest Date</th>
         <th class="amount">Rate</th>
         <th style="font-size:.7rem;text-transform:uppercase;letter-spacing:.05em;color:var(--text-muted)">Source</th>
+        <th style="text-align:right;">Actions</th>
       </tr>
     </thead>
     <tbody>
@@ -60,18 +134,66 @@ window.CURRENT_TAB = {id:'prices', label:'Prices', url:'{% url "price_list" %}',
           1 {{ p.commodity_mnemonic }} = {{ p.value_num }} {{ p.currency }}
         </td>
         <td style="font-size:.8rem;color:var(--text-muted);">{{ p.source }}</td>
+        <td style="text-align:right;white-space:nowrap;">
+          <button type="button" class="btn-sm js-prefill-price"
+                  data-commodity="{{ p.commodity_mnemonic }}"
+                  data-currency="{{ p.currency }}"
+                  data-namespace="{{ p.commodity_namespace }}"
+                  data-value="{{ p.value_num }}">
+            Update
+          </button>
+          <form method="post" action="{% url 'price_delete' p.pk %}" style="display:inline;"
+                onsubmit="return confirm('Delete price for {{ p.commodity_mnemonic|escapejs }}/{{ p.currency|escapejs }}?');">
+            {% csrf_token %}
+            <button type="submit" class="btn-sm btn-sm-del">✕</button>
+          </form>
+        </td>
       </tr>
       {% endfor %}
     </tbody>
   </table>
   {% else %}
   <div style="padding:24px;color:var(--text-muted);font-size:.9rem;">
-    No price data yet. Click <strong>↻ Update Rates</strong> to download from the ECB.
+    No price data yet. Click <strong>↻ Update Rates</strong> to download currency rates from the ECB, or enter a manual price above.
   </div>
   {% endif %}
 </div>
 
+{{ commodity_namespaces|json_script:"commodity-ns-map" }}
 <script>
+const COMMODITY_NS = JSON.parse(document.getElementById('commodity-ns-map').textContent);
+
+function prefillManualPrice(commodity, currency, namespace, value) {
+  const cEl = document.getElementById('mp-commodity');
+  const curEl = document.getElementById('mp-currency');
+  const nsEl = document.getElementById('mp-namespace');
+  const valEl = document.getElementById('mp-value');
+  cEl.value = commodity || '';
+  if (currency) curEl.value = currency;
+  if (namespace) nsEl.value = namespace;
+  else if (COMMODITY_NS[commodity]) nsEl.value = COMMODITY_NS[commodity];
+  valEl.value = value || '';
+  document.getElementById('manual-price-card').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  valEl.focus();
+  valEl.select();
+}
+
+document.getElementById('mp-commodity').addEventListener('change', function () {
+  const ns = COMMODITY_NS[this.value.trim()];
+  if (ns) document.getElementById('mp-namespace').value = ns;
+});
+
+document.addEventListener('click', function (e) {
+  const btn = e.target.closest('.js-prefill-price');
+  if (!btn) return;
+  prefillManualPrice(
+    btn.dataset.commodity,
+    btn.dataset.currency,
+    btn.dataset.namespace,
+    btn.dataset.value
+  );
+});
+
 document.getElementById('update-btn').addEventListener('click', async function () {
   const btn = this;
   const status = document.getElementById('update-status');
