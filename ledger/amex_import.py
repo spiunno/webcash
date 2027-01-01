@@ -15,13 +15,18 @@ row's fields — re-importing the same statement is therefore a no-op.
 """
 import re
 import uuid
-from datetime import date
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 
 import pdfplumber
 
-from .fineco_import import _get_or_create_imbalance_account, _suggest_counterpart_account
-from .models import Split, Transaction
+from .importers.common import (
+    create_two_split_transaction,
+    get_or_create_imbalance_account as _get_or_create_imbalance_account,
+    parse_italian_amount as _parse_amount,
+    parse_short_date as _parse_short_date,
+    suggest_counterpart_account as _suggest_counterpart_account,
+)
+from .models import Transaction
 
 AMEX_NAMESPACE = uuid.NAMESPACE_URL
 
@@ -93,6 +98,8 @@ def extract_rows(pdf_path):
                 if m:
                     descrizione = m.group("descrizione").strip()
                     importo = _parse_amount(m.group("importo"))
+                    if importo is None:
+                        continue
                     is_payment = PAYMENT_MARKER in descrizione.upper()
                     if is_payment:
                         importo = -importo
@@ -122,23 +129,6 @@ def _validate_totals(rows, totals):
                 f"{section}: statement total {expected:.2f} but extracted rows sum to {actual:.2f}"
             )
     return warnings
-
-
-def _parse_short_date(short_date):
-    """Convert 'DD.MM.YY' to a date object."""
-    day, month, year = short_date.split(".")
-    year_full = int(year) + (2000 if int(year) < 50 else 1900)
-    return date(year_full, int(month), int(day))
-
-
-def _parse_amount(amount_str):
-    """Convert Italian-format amount (e.g. '1.234,56') to Decimal, or None if blank."""
-    if not amount_str or not amount_str.strip():
-        return None
-    try:
-        return Decimal(amount_str.replace(".", "").replace(",", "."))
-    except InvalidOperation:
-        return None
 
 
 def _import_rows(rows, account, card_number, stats, _cb):
@@ -176,15 +166,20 @@ def _import_rows(rows, account, card_number, stats, _cb):
             counterpart = _get_or_create_imbalance_account(currency)
             stats['uncategorized'] += 1
 
-        txn = Transaction.objects.create(
-            guid=guid, post_date=post_date, description=description, currency=currency,
-        )
         # A positive importo is a purchase/fee (increases what's owed); a
         # negative one (the ADDEBITO IN C/C payment row) is a credit. The
         # card account is a liability, so a purchase is a negative split
         # there (see Account.normal_balance).
-        Split.objects.create(transaction=txn, account=account, value_num=-amount, memo=card_number)
-        Split.objects.create(transaction=txn, account=counterpart, value_num=amount)
+        create_two_split_transaction(
+            guid=guid,
+            post_date=post_date,
+            description=description,
+            currency=currency,
+            primary_account=account,
+            primary_amount=-amount,
+            counterpart_account=counterpart,
+            primary_memo=card_number,
+        )
         stats['transactions_created'] += 1
 
         _cb('Importing card transactions', i + 1, len(rows))
