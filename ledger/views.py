@@ -284,23 +284,41 @@ def account_register_rows(request, account_id):
 # GnuCash import
 # ---------------------------------------------------------------------------
 
+def _make_throttled_progress_cb(job_id, min_interval=0.25, min_step=50):
+    """Return a progress callback that throttles ImportJob UPDATE queries."""
+    import time
+
+    last_phase = None
+    last_current = -1
+    last_ts = 0.0
+
+    def progress_cb(phase, current, total):
+        nonlocal last_phase, last_current, last_ts
+        now = time.monotonic()
+        phase_changed = (phase != last_phase)
+        at_boundary = (current == 0 or (total > 0 and current >= total))
+        step_reached = (current - last_current) >= min_step
+        time_reached = (now - last_ts) >= min_interval
+        if phase_changed or at_boundary or step_reached or time_reached:
+            ImportJob.objects.filter(pk=job_id).update(
+                phase=phase, progress=current, total=total
+            )
+            last_phase = phase
+            last_current = current
+            last_ts = now
+
+    return progress_cb
+
+
 def _run_import_job(job_id, tmp_path):
     """Run the GnuCash import in a background thread."""
     # Each thread needs its own DB connection
     connection.close()
 
-    from .models import ImportJob  # avoid circular at module level
-
-    job = ImportJob.objects.get(pk=job_id)
-    job.status = ImportJob.RUNNING
-    job.save(update_fields=['status'])
-
-    def progress_cb(phase, current, total):
-        ImportJob.objects.filter(pk=job_id).update(
-            phase=phase, progress=current, total=total
-        )
+    progress_cb = _make_throttled_progress_cb(job_id)
 
     try:
+        ImportJob.objects.filter(pk=job_id).update(status=ImportJob.RUNNING)
         stats = import_file(tmp_path, progress_cb=progress_cb)
         job = ImportJob.objects.get(pk=job_id)
         job.status = ImportJob.DONE
@@ -377,18 +395,10 @@ def _run_fineco_import_job(job_id, tmp_path, account_id, card_account_id):
     # Each thread needs its own DB connection
     connection.close()
 
-    from .models import Account, ImportJob  # avoid circular at module level
-
-    job = ImportJob.objects.get(pk=job_id)
-    job.status = ImportJob.RUNNING
-    job.save(update_fields=['status'])
-
-    def progress_cb(phase, current, total):
-        ImportJob.objects.filter(pk=job_id).update(
-            phase=phase, progress=current, total=total
-        )
+    progress_cb = _make_throttled_progress_cb(job_id)
 
     try:
+        ImportJob.objects.filter(pk=job_id).update(status=ImportJob.RUNNING)
         account = Account.objects.get(pk=account_id)
         card_account = Account.objects.get(pk=card_account_id)
         stats = import_fineco_file(tmp_path, account, card_account=card_account, progress_cb=progress_cb)
@@ -464,18 +474,10 @@ def _run_amex_import_job(job_id, tmp_path, account_id):
     # Each thread needs its own DB connection
     connection.close()
 
-    from .models import Account, ImportJob  # avoid circular at module level
-
-    job = ImportJob.objects.get(pk=job_id)
-    job.status = ImportJob.RUNNING
-    job.save(update_fields=['status'])
-
-    def progress_cb(phase, current, total):
-        ImportJob.objects.filter(pk=job_id).update(
-            phase=phase, progress=current, total=total
-        )
+    progress_cb = _make_throttled_progress_cb(job_id)
 
     try:
+        ImportJob.objects.filter(pk=job_id).update(status=ImportJob.RUNNING)
         account = Account.objects.get(pk=account_id)
         stats = import_amex_file(tmp_path, account, progress_cb=progress_cb)
         job = ImportJob.objects.get(pk=job_id)
@@ -544,18 +546,10 @@ def _run_cedolino_import_job(job_id, tmp_path, account_id, post_date):
     # Each thread needs its own DB connection
     connection.close()
 
-    from .models import Account, ImportJob  # avoid circular at module level
-
-    job = ImportJob.objects.get(pk=job_id)
-    job.status = ImportJob.RUNNING
-    job.save(update_fields=['status'])
-
-    def progress_cb(phase, current, total):
-        ImportJob.objects.filter(pk=job_id).update(
-            phase=phase, progress=current, total=total
-        )
+    progress_cb = _make_throttled_progress_cb(job_id)
 
     try:
+        ImportJob.objects.filter(pk=job_id).update(status=ImportJob.RUNNING)
         account = Account.objects.get(pk=account_id)
         stats = import_cedolino_file(tmp_path, account, post_date, progress_cb=progress_cb)
         job = ImportJob.objects.get(pk=job_id)
