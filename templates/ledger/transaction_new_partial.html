@@ -144,10 +144,10 @@
 
 {# Render all_accounts as JSON for JS cloning #}
 <script id="new-accounts-json" type="application/json">
-[{% for acc in all_accounts %}{"id":{{ acc.id }},"name":"{{ acc.full_path|escapejs }}","ccy":"{{ acc.commodity_mnemonic }}"}{% if not forloop.last %},{% endif %}{% endfor %}]
+[{% for acc in all_accounts %}{"id":{{ acc.id }},"name":"{{ acc.full_path|escapejs }}","ccy":"{{ acc.commodity_mnemonic|escapejs }}"}{% if not forloop.last %},{% endif %}{% endfor %}]
 </script>
 <script id="new-current-account-json" type="application/json">
-{"id":{{ account.id }},"name":"{{ account.name|escapejs }}","ccy":"{{ account.commodity_mnemonic }}"}
+{"id":{{ account.id }},"name":"{{ account.name|escapejs }}","ccy":"{{ account.commodity_mnemonic|escapejs }}"}
 </script>
 <script>
 // ── Account Picker ────────────────────────────────────────────────────────
@@ -324,8 +324,13 @@ window.attachNewTxnForm = function () {
     creditIn.addEventListener('input', computeConverted);
   }
 
+  function escHtml(s) {
+    return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+
   // ── Autocomplete ──────────────────────────────────────────────────────
   let acTimer = null;
+  let acResults = [];
   const acUrl = '{% url "transaction_autocomplete" account.id %}';
 
   descIn.addEventListener('input', () => {
@@ -335,14 +340,27 @@ window.attachNewTxnForm = function () {
     acTimer = setTimeout(async () => {
       const res = await fetch(`${acUrl}?q=${encodeURIComponent(q)}`);
       const data = await res.json();
-      if (!data.results.length) { acDrop.style.display = 'none'; return; }
-      acDrop.innerHTML = data.results.map(r =>
-        `<div class="ac-item" data-json='${JSON.stringify(r).replace(/'/g,"&#39;")}'>
-           <span style="font-size:.84rem;">${r.description}</span>
-           ${!r.multi ? `<span style="font-size:.75rem;color:var(--text-muted);float:right">
-             ${r.account_name} · ${r.debit?'+':'−'}${r.amount}</span>` : ''}
-         </div>`
-      ).join('');
+      acResults = data.results || [];
+      if (!acResults.length) { acDrop.style.display = 'none'; return; }
+      acDrop.textContent = '';
+      acResults.forEach((r, i) => {
+        const item = document.createElement('div');
+        item.className = 'ac-item';
+        item.dataset.idx = String(i);
+        const descSpan = document.createElement('span');
+        descSpan.style.fontSize = '.84rem';
+        descSpan.textContent = r.description || '';
+        item.appendChild(descSpan);
+        if (!r.multi) {
+          const metaSpan = document.createElement('span');
+          metaSpan.style.fontSize = '.75rem';
+          metaSpan.style.color = 'var(--text-muted)';
+          metaSpan.style.float = 'right';
+          metaSpan.textContent = `${r.account_name} · ${r.debit ? '+' : '−'}${r.amount}`;
+          item.appendChild(metaSpan);
+        }
+        acDrop.appendChild(item);
+      });
       acDrop.style.display = 'block';
     }, 200);
   });
@@ -350,7 +368,8 @@ window.attachNewTxnForm = function () {
   acDrop.addEventListener('click', e => {
     const item = e.target.closest('.ac-item');
     if (!item) return;
-    const r = JSON.parse(item.dataset.json);
+    const r = acResults[parseInt(item.dataset.idx, 10)];
+    if (!r) return;
     descIn.value = r.description;
     acDrop.style.display = 'none';
     if (!r.multi && r.account_id) {
@@ -381,20 +400,20 @@ window.attachNewTxnForm = function () {
       <td style="padding:4px 6px;">
         <div class="acct-picker">
           <input type="text" class="acct-picker-search" placeholder="Cerca conto…" autocomplete="off">
-          <input type="hidden" class="acct-picker-value" name="split_${idx}_account" value="${accId || ''}">
+          <input type="hidden" class="acct-picker-value" name="split_${idx}_account" value="${escHtml(accId || '')}">
           <div class="acct-picker-drop"></div>
         </div>
       </td>
       <td style="padding:4px 6px;">
-        <input type="text" name="split_${idx}_memo" value="${memo}"
+        <input type="text" name="split_${idx}_memo" value="${escHtml(memo)}"
                style="width:100%;padding:4px 6px;font-size:.82rem;border:1px solid var(--border);border-radius:4px;" placeholder="memo">
       </td>
       <td style="padding:4px 6px;">
-        <input type="text" name="split_${idx}_value" class="nm-debit" value="${debit}" placeholder="0.00"
+        <input type="text" name="split_${idx}_value" class="nm-debit" value="${escHtml(debit)}" placeholder="0.00"
                style="width:100%;padding:4px 6px;font-size:.82rem;border:1px solid var(--border);border-radius:4px;text-align:right;">
       </td>
       <td style="padding:4px 6px;">
-        <input type="text" name="split_${idx}_value_credit" class="nm-credit" value="${credit}" placeholder="0.00"
+        <input type="text" name="split_${idx}_value_credit" class="nm-credit" value="${escHtml(credit)}" placeholder="0.00"
                style="width:100%;padding:4px 6px;font-size:.82rem;border:1px solid var(--border);border-radius:4px;text-align:right;">
       </td>
       <td style="padding:4px 2px;text-align:center;">

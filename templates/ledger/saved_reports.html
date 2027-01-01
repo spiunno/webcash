@@ -71,17 +71,17 @@ function render() {
   }
 
   el.innerHTML = configs.map((c, idx) => `
-    <div class="sr-row" id="sr-row-${c.id}">
+    <div class="sr-row" data-sr-idx="${idx}">
       <div class="sr-info">
-        <div class="sr-name" id="sr-name-${c.id}">${escHtml(c.name)}</div>
-        <div class="sr-summary">${cfgSummary(c.params)}</div>
-        <div class="sr-meta">Saved ${c.savedAt}</div>
+        <div class="sr-name">${escHtml(c.name)}</div>
+        <div class="sr-summary">${escHtml(cfgSummary(c.params || {}))}</div>
+        <div class="sr-meta">Saved ${escHtml(c.savedAt)}</div>
       </div>
       <div class="sr-actions">
-        <a class="btn-sm" href="${RPT_URL}?load=${c.id}&run=1">▶ Open</a>
-        <a class="btn-sm" href="${RPT_URL}?load=${c.id}">✎ Edit</a>
-        <button class="btn-sm" onclick="togglePin('${c.id}')" title="${c.pinned ? 'Remove from dashboard' : 'Pin to dashboard'}">${c.pinned ? '📌 Pinned' : '☆ Pin'}</button>
-        <button class="btn-sm btn-sm-del" onclick="confirmDelete('${c.id}')">✕ Delete</button>
+        <a class="btn-sm" href="${RPT_URL}?load=${encodeURIComponent(c.id)}&run=1">▶ Open</a>
+        <a class="btn-sm" href="${RPT_URL}?load=${encodeURIComponent(c.id)}">✎ Edit</a>
+        <button class="btn-sm" data-action="pin" data-id="${escHtml(c.id)}" title="${c.pinned ? 'Remove from dashboard' : 'Pin to dashboard'}">${c.pinned ? '📌 Pinned' : '☆ Pin'}</button>
+        <button class="btn-sm btn-sm-del" data-action="delete" data-id="${escHtml(c.id)}">✕ Delete</button>
       </div>
     </div>
     ${idx < configs.length-1 ? '<hr class="sr-divider">' : ''}
@@ -89,7 +89,7 @@ function render() {
 }
 
 function escHtml(s) {
-  return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
 function confirmDelete(id) {
@@ -99,6 +99,14 @@ function confirmDelete(id) {
   saveSavedConfigs(getSavedConfigs().filter(c => c.id !== id));
   render();
 }
+
+document.getElementById('sr-list').addEventListener('click', e => {
+  const btn = e.target.closest('button[data-action]');
+  if (!btn) return;
+  const id = btn.dataset.id;
+  if (btn.dataset.action === 'pin') togglePin(id);
+  else if (btn.dataset.action === 'delete') confirmDelete(id);
+});
 
 render();
 </script>

@@ -322,8 +322,8 @@
   .fx-lock-opt input { width: auto; padding: 0; border: none; }
 </style>
 
+{{ account_currencies|json_script:"acct-ccys-data" }}
 <script>
-// ── Account Picker ────────────────────────────────────────────────────────
 function initAccountPicker(pickerEl, accounts, selectedId) {
   const search = pickerEl.querySelector('.acct-picker-search');
   const hidden = pickerEl.querySelector('.acct-picker-value');
@@ -428,10 +428,20 @@ function upgradeSelectToPicker(selectEl, accounts) {
 
   const pickerEl = document.createElement('div');
   pickerEl.className = 'acct-picker';
-  pickerEl.innerHTML =
-    `<input type="text" class="acct-picker-search" placeholder="Cerca conto…" autocomplete="off">` +
-    `<input type="hidden" class="account-select acct-picker-value" name="${name}"${required?' required':''} value="${selectedId}">` +
-    `<div class="acct-picker-drop"></div>`;
+  const searchInput = document.createElement('input');
+  searchInput.type = 'text';
+  searchInput.className = 'acct-picker-search';
+  searchInput.placeholder = 'Cerca conto…';
+  searchInput.autocomplete = 'off';
+  const hiddenInput = document.createElement('input');
+  hiddenInput.type = 'hidden';
+  hiddenInput.className = 'account-select acct-picker-value';
+  hiddenInput.name = name;
+  if (required) hiddenInput.required = true;
+  hiddenInput.value = selectedId;
+  const dropDiv = document.createElement('div');
+  dropDiv.className = 'acct-picker-drop';
+  pickerEl.append(searchInput, hiddenInput, dropDiv);
 
   selectEl.parentNode.replaceChild(pickerEl, selectEl);
   initAccountPicker(pickerEl, accounts, selectedId);
@@ -439,8 +449,8 @@ function upgradeSelectToPicker(selectEl, accounts) {
 }
 
 (function () {
-  const TXN_CCY = '{{ txn_currency }}';
-  const ACCT_CCYS = {{ account_currencies|safe }};
+  const TXN_CCY = '{{ txn_currency|escapejs }}';
+  const ACCT_CCYS = JSON.parse(document.getElementById('acct-ccys-data').textContent);
   const ALL_ACCOUNTS = JSON.parse(document.getElementById('all-accounts-json').textContent);
 
   const body = document.getElementById('splits-body');

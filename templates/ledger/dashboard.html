@@ -93,6 +93,10 @@ const CFG_KEY  = 'webcash_nw_configs_v1';
 const DATA_URL = '{% url "networth_report_data" %}';
 const RPT_URL  = '{% url "networth_report" %}';
 
+function escHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
 function fmtDate(d) {
   return d.getFullYear() + '-' +
     String(d.getMonth()+1).padStart(2,'0') + '-' +
@@ -190,8 +194,12 @@ async function loadWidget(cfg, container) {
     container.querySelector('.widget-subtitle').textContent = `${start} → ${end}`;
 
   } catch(e) {
-    container.querySelector('.widget-chart-wrap').innerHTML =
-      `<p class="widget-error">Error: ${e.message}</p>`;
+    const wrap = container.querySelector('.widget-chart-wrap');
+    wrap.textContent = '';
+    const errEl = document.createElement('p');
+    errEl.className = 'widget-error';
+    errEl.textContent = `Error: ${e.message}`;
+    wrap.appendChild(errEl);
   }
 }
 
@@ -200,7 +208,7 @@ function renderWidgets() {
   const pinned  = configs.filter(c => c.pinned);
   const root    = document.getElementById('dashboard-widgets');
 
-  if (!pinned.length) { root.innerHTML = ''; return; }
+  if (!pinned.length) { root.textContent = ''; return; }
 
   root.innerHTML = `
     <div class="widget-section-header">
@@ -208,16 +216,16 @@ function renderWidgets() {
       <a href="${RPT_URL}" class="btn-link" style="font-size:.85rem">+ Add widget</a>
     </div>
     <div class="widget-grid">
-      ${pinned.map(cfg => `
-        <div class="card widget-card" id="widget-${cfg.id}">
+      ${pinned.map((cfg, idx) => `
+        <div class="card widget-card" data-widget-idx="${idx}">
           <div class="widget-header">
             <div>
-              <div class="widget-title">${cfg.name}</div>
-              <div class="widget-subtitle">${cfg.params.currency || 'EUR'}</div>
+              <div class="widget-title">${escHtml(cfg.name)}</div>
+              <div class="widget-subtitle">${escHtml((cfg.params && cfg.params.currency) || 'EUR')}</div>
             </div>
             <div class="widget-actions">
-              <a href="${RPT_URL}?load=${cfg.id}&run=1" class="btn-sm" title="Open full report">↗</a>
-              <button class="btn-sm btn-sm-del" onclick="unpin('${cfg.id}')" title="Remove from dashboard">✕</button>
+              <a href="${RPT_URL}?load=${encodeURIComponent(cfg.id)}&run=1" class="btn-sm" title="Open full report">↗</a>
+              <button class="btn-sm btn-sm-del" data-unpin-id="${escHtml(cfg.id)}" title="Remove from dashboard">✕</button>
             </div>
           </div>
           <div class="widget-chart-wrap"><div class="widget-loading">Loading…</div></div>
@@ -225,8 +233,16 @@ function renderWidgets() {
       `).join('')}
     </div>`;
 
-  pinned.forEach(cfg => loadWidget(cfg, document.getElementById('widget-' + cfg.id)));
+  pinned.forEach((cfg, idx) => {
+    const card = root.querySelector(`.widget-card[data-widget-idx="${idx}"]`);
+    if (card) loadWidget(cfg, card);
+  });
 }
+
+document.getElementById('dashboard-widgets').addEventListener('click', e => {
+  const btn = e.target.closest('button[data-unpin-id]');
+  if (btn) unpin(btn.dataset.unpinId);
+});
 
 renderWidgets();
 </script>

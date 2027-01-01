@@ -168,11 +168,16 @@ window.CURRENT_TAB = {
 
 </div>
 
+{{ accounts_data|json_script:"flow-accounts-data" }}
 <script>
-const REPORT_MODE  = '{{ mode }}';
-const ACCOUNTS     = {{ accounts_json|safe }};
+const REPORT_MODE  = '{{ mode|escapejs }}';
+const ACCOUNTS     = JSON.parse(document.getElementById('flow-accounts-data').textContent);
 const DATA_URL     = '{% if mode == "income" %}{% url "income_report_data" %}{% else %}{% url "expense_report_data" %}{% endif %}';
-const CFG_KEY      = 'webcash_{{ mode }}_configs_v1';
+const CFG_KEY      = 'webcash_{{ mode|escapejs }}_configs_v1';
+
+function escHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
 
 /* ── Date preset helpers ──────────────────────────────────────── */
 function fmtDate(d) {
@@ -242,15 +247,16 @@ function renderNode(a, depth) {
   const checked = checkedIds.has(a.id) ? ' checked' : '';
   const cls = ['acct-node', a.hidden?'acct-hidden':'', a.placeholder?'acct-placeholder':''].filter(Boolean).join(' ');
 
+  const aid = Number(a.id);
   let h = `<div class="${cls}" style="padding-left:${pad}px">`;
   if (a.placeholder) {
     h += `<span class="acct-chevron">▸</span>`;
   } else {
-    h += `<input type="checkbox" data-id="${a.id}"${checked} onchange="toggleAcct(${a.id},this.checked)">`;
+    h += `<input type="checkbox" data-id="${aid}"${checked} onchange="toggleAcct(${aid},this.checked)">`;
   }
-  h += `<span class="acct-name" title="${a.type} · ${a.commodity}">${a.name}</span>`;
+  h += `<span class="acct-name" title="${escHtml(a.type)} · ${escHtml(a.commodity)}">${escHtml(a.name)}</span>`;
   if (children.length && !a.placeholder) {
-    h += `<button class="btn-link" onclick="selectChildren(${a.id})" title="Select all descendants">+sub</button>`;
+    h += `<button class="btn-link" onclick="selectChildren(${aid})" title="Select all descendants">+sub</button>`;
   }
   h += `</div>`;
   children.forEach(c => { h += renderNode(c, depth+1); });
@@ -399,12 +405,20 @@ function renderSavedConfigs() {
   }
   el.innerHTML = configs.map(c => `
     <div class="saved-cfg-row">
-      <span class="saved-cfg-name" title="Saved ${c.savedAt}">${c.name}</span>
-      <button class="btn-sm" onclick="loadConfig('${c.id}')">Open</button>
-      <button class="btn-sm" onclick="togglePin('${c.id}')" title="${c.pinned ? 'Remove from dashboard' : 'Pin to dashboard'}">${c.pinned ? '📌' : '☆'}</button>
-      <button class="btn-sm btn-sm-del" onclick="deleteConfig('${c.id}')" title="Delete">✕</button>
+      <span class="saved-cfg-name" title="Saved ${escHtml(c.savedAt)}">${escHtml(c.name)}</span>
+      <button class="btn-sm" data-action="load" data-id="${escHtml(c.id)}">Open</button>
+      <button class="btn-sm" data-action="pin" data-id="${escHtml(c.id)}" title="${c.pinned ? 'Remove from dashboard' : 'Pin to dashboard'}">${c.pinned ? '📌' : '☆'}</button>
+      <button class="btn-sm btn-sm-del" data-action="delete" data-id="${escHtml(c.id)}" title="Delete">✕</button>
     </div>`).join('');
 }
+document.getElementById('saved-configs-list').addEventListener('click', e => {
+  const btn = e.target.closest('button[data-action]');
+  if (!btn) return;
+  const id = btn.dataset.id;
+  if (btn.dataset.action === 'load') loadConfig(id);
+  else if (btn.dataset.action === 'pin') togglePin(id);
+  else if (btn.dataset.action === 'delete') deleteConfig(id);
+});
 function toggleSavePanel() {
   const p = document.getElementById('save-panel');
   const btn = document.getElementById('save-toggle-btn');
@@ -613,28 +627,26 @@ function renderTable(data, cur, yMode) {
     colCats.push({label: 'Other', data: otherData, total: rest.reduce((s,c)=>s+c.total,0)});
   }
 
-  const esc = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-
   let h = `<table><thead><tr><th>Date</th>`;
-  colCats.forEach(c => { h += `<th class="amount">${esc(c.label)}</th>`; });
+  colCats.forEach(c => { h += `<th class="amount">${escHtml(c.label)}</th>`; });
   h += `<th class="amount">Total</th></tr></thead><tbody>`;
 
   data.dates.forEach((d, i) => {
     const rowTotal = colCats.reduce((s, c) => s + (c.data[i] || 0), 0);
-    h += `<tr><td>${d}</td>`;
+    h += `<tr><td>${escHtml(d)}</td>`;
     colCats.forEach(c => {
       const v = c.data[i] || 0;
       if (yMode === 'percent') {
         const pct = rowTotal === 0 ? 0 : Math.round(Math.abs(v) / Math.abs(rowTotal) * 1000) / 10;
         h += `<td class="amount">${pct.toFixed(1)}%</td>`;
       } else {
-        h += `<td class="amount positive">${fmtAmt(v, cur)}</td>`;
+        h += `<td class="amount positive">${escHtml(fmtAmt(v, cur))}</td>`;
       }
     });
     if (yMode === 'percent') {
       h += `<td class="amount">100%</td>`;
     } else {
-      h += `<td class="amount positive">${fmtAmt(rowTotal, cur)}</td>`;
+      h += `<td class="amount positive">${escHtml(fmtAmt(rowTotal, cur))}</td>`;
     }
     h += `</tr>`;
   });
@@ -642,10 +654,10 @@ function renderTable(data, cur, yMode) {
   // Totals row
   h += `<tr style="font-weight:600"><td>Total</td>`;
   colCats.forEach(c => {
-    h += `<td class="amount positive">${fmtAmt(c.total, cur)}</td>`;
+    h += `<td class="amount positive">${escHtml(fmtAmt(c.total, cur))}</td>`;
   });
   const grandTotal = colCats.reduce((s,c) => s+c.total, 0);
-  h += `<td class="amount positive">${fmtAmt(grandTotal, cur)}</td></tr>`;
+  h += `<td class="amount positive">${escHtml(fmtAmt(grandTotal, cur))}</td></tr>`;
 
   h += `</tbody></table>`;
   document.getElementById('rpt-table-wrap').innerHTML = h;

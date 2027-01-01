@@ -1,7 +1,7 @@
 {% load static %}
 <!DOCTYPE html>
 <html lang="{{ prefs.language|default:'en' }}"
-      style="--accent:{{ prefs.accent_color|default:'#4a9238' }};">
+      style="--accent:{{ prefs.safe_accent_color|default:'#4a9238' }};">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
