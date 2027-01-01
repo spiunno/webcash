@@ -670,6 +670,212 @@ class XssAndCssInjectionSecurityTests(TestCase):
         self.assertNotContains(resp, 'red;color:blue')
 
 
+class TransactionAtomicityAndValidationTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user('atomicuser', password='testpassword123')
+        self.client.force_login(self.user)
+        self.bank = Account.objects.create(name='Bank', account_type=Account.BANK, commodity_mnemonic='EUR')
+        self.usd = Account.objects.create(name='USD Wallet', account_type=Account.CASH, commodity_mnemonic='USD')
+        self.food = Account.objects.create(name='Food', account_type=Account.EXPENSE, commodity_mnemonic='EUR')
+        self.placeholder = Account.objects.create(
+            name='Expenses Header', account_type=Account.EXPENSE, placeholder=True,
+        )
+
+    def test_edit_abs_dec_preserves_four_decimal_precision(self):
+        self.assertEqual(ledger_tags.edit_abs_dec(Decimal('-10.0000')), '10.00')
+        self.assertEqual(ledger_tags.edit_abs_dec(Decimal('10.1250')), '10.125')
+        self.assertEqual(ledger_tags.edit_abs_dec(Decimal('-0.1234')), '0.1234')
+        self.assertEqual(ledger_tags.edit_abs_dec(Decimal('NaN')), '')
+
+    def test_inline_edit_preserves_confirmed_and_quantity_num(self):
+        txn = Transaction.objects.create(post_date=date(2026, 6, 1), description='FX', currency='EUR')
+        s1 = Split.objects.create(
+            transaction=txn, account=self.bank, value_num=Decimal('-100.0000'), confirmed=True,
+        )
+        s2 = Split.objects.create(
+            transaction=txn, account=self.usd, value_num=Decimal('100.0000'),
+            quantity_num=Decimal('112.345678'), confirmed=False,
+        )
+
+        # No Price rows exist — inline edit must preserve both confirmed and custom quantity_num
+        resp = self.client.post(f'/transaction/{txn.pk}/edit/?partial=1', {
+            'partial': '1',
+            'post_date': '2026-06-02',
+            'description': 'FX renamed',
+            'split_0_id': str(s1.pk),
+            'split_0_account': str(self.bank.pk),
+            'split_0_value': '-100.0000',
+            'split_0_memo': 'updated memo',
+            'split_0_quantity': '',
+            'split_1_id': str(s2.pk),
+            'split_1_account': str(self.usd.pk),
+            'split_1_value': '100.0000',
+            'split_1_memo': '',
+            'split_1_quantity': '112.345678',
+        })
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json(), {'ok': True})
+
+        s1.refresh_from_db()
+        s2.refresh_from_db()
+        self.assertTrue(s1.confirmed)
+        self.assertEqual(s1.memo, 'updated memo')
+        self.assertEqual(s2.quantity_num, Decimal('112.345678'))
+
+    def test_edit_forms_render_full_four_decimal_precision(self):
+        txn = Transaction.objects.create(post_date=date(2026, 6, 3), description='Precise', currency='EUR')
+        Split.objects.create(transaction=txn, account=self.bank, value_num=Decimal('-10.1234'))
+        Split.objects.create(transaction=txn, account=self.food, value_num=Decimal('10.1234'))
+
+        for url in (f'/transaction/{txn.pk}/edit/', f'/transaction/{txn.pk}/edit/?partial=1'):
+            resp = self.client.get(url)
+            self.assertEqual(resp.status_code, 200)
+            self.assertContains(resp, '10.1234')
+
+    def test_transaction_edit_rolls_back_atomically_on_error(self):
+        from unittest import mock
+
+        txn = Transaction.objects.create(post_date=date(2026, 6, 4), description='Original', currency='EUR')
+        s1 = Split.objects.create(transaction=txn, account=self.bank, value_num=Decimal('-50.0000'))
+        s2 = Split.objects.create(transaction=txn, account=self.food, value_num=Decimal('50.0000'))
+
+        with mock.patch.object(Split.objects, 'create', side_effect=RuntimeError('DB failure')):
+            with self.assertRaises(RuntimeError):
+                self.client.post(f'/transaction/{txn.pk}/edit/', {
+                    'post_date': '2026-06-05',
+                    'description': 'Mutated',
+                    'split_0_id': str(s1.pk),
+                    'split_0_account': str(self.bank.pk),
+                    'split_0_value': '-50.00',
+                    'split_0_memo': 'changed',
+                    'split_1_id': str(s2.pk),
+                    'split_1_account': str(self.food.pk),
+                    'split_1_value': '30.00',
+                    'split_1_memo': '',
+                    'split_2_account': str(self.usd.pk),
+                    'split_2_value': '20.00',
+                    'split_2_memo': '',
+                })
+
+        txn.refresh_from_db()
+        s1.refresh_from_db()
+        self.assertEqual(txn.description, 'Original')
+        self.assertEqual(s1.memo, '')
+        self.assertEqual(txn.splits.count(), 2)
+        self.assertEqual(set(txn.splits.values_list('pk', flat=True)), {s1.pk, s2.pk})
+
+    def test_transaction_edit_rejects_invalid_inputs_without_500(self):
+        txn = Transaction.objects.create(post_date=date(2026, 6, 4), description='Valid', currency='EUR')
+        Split.objects.create(transaction=txn, account=self.bank, value_num=Decimal('-20.00'))
+        Split.objects.create(transaction=txn, account=self.food, value_num=Decimal('20.00'))
+
+        bad_payloads = [
+            # Invalid date
+            {
+                'post_date': 'not-a-date', 'description': 'x',
+                'split_0_account': str(self.bank.pk), 'split_0_value': '-20',
+                'split_1_account': str(self.food.pk), 'split_1_value': '20',
+            },
+            # Non-integer account id
+            {
+                'post_date': '2026-06-04', 'description': 'x',
+                'split_0_account': 'abc', 'split_0_value': '-20',
+                'split_1_account': str(self.food.pk), 'split_1_value': '20',
+            },
+            # NaN amount
+            {
+                'post_date': '2026-06-04', 'description': 'x',
+                'split_0_account': str(self.bank.pk), 'split_0_value': 'NaN',
+                'split_1_account': str(self.food.pk), 'split_1_value': '20',
+            },
+            # Placeholder account
+            {
+                'post_date': '2026-06-04', 'description': 'x',
+                'split_0_account': str(self.bank.pk), 'split_0_value': '-20',
+                'split_1_account': str(self.placeholder.pk), 'split_1_value': '20',
+            },
+            # Invalid quantity
+            {
+                'post_date': '2026-06-04', 'description': 'x',
+                'split_0_account': str(self.bank.pk), 'split_0_value': '-20',
+                'split_1_account': str(self.usd.pk), 'split_1_value': '20',
+                'split_1_quantity': 'Infinity',
+            },
+        ]
+        for payload in bad_payloads:
+            resp = self.client.post(f'/transaction/{txn.pk}/edit/', payload)
+            self.assertEqual(resp.status_code, 200)
+            self.assertTrue(resp.context['errors'], f'Expected errors for {payload}')
+
+        txn.refresh_from_db()
+        self.assertEqual(txn.description, 'Valid')
+
+    def test_transaction_new_rejects_self_transfer_placeholder_and_non_finite(self):
+        bad_simple = [
+            # Self-transfer
+            {'mode': 'simple', 'post_date': '2026-06-10', 'to_account': str(self.bank.pk), 'debit': '10'},
+            # Placeholder destination
+            {'mode': 'simple', 'post_date': '2026-06-10', 'to_account': str(self.placeholder.pk), 'debit': '10'},
+            # Non-integer to_account
+            {'mode': 'simple', 'post_date': '2026-06-10', 'to_account': 'not-an-id', 'debit': '10'},
+            # Non-finite amount
+            {'mode': 'simple', 'post_date': '2026-06-10', 'to_account': str(self.food.pk), 'debit': 'Infinity'},
+            # Invalid converted quantity
+            {
+                'mode': 'simple', 'post_date': '2026-06-10',
+                'to_account': str(self.usd.pk), 'debit': '10', 'to_quantity': 'NaN',
+            },
+        ]
+        for payload in bad_simple:
+            resp = self.client.post(f'/account/{self.bank.pk}/new/', payload)
+            self.assertEqual(resp.status_code, 200)
+            self.assertTrue(resp.context['errors'], f'Expected errors for {payload}')
+
+        # Posting directly on a placeholder register is rejected
+        resp = self.client.post(f'/account/{self.placeholder.pk}/new/', {
+            'mode': 'simple', 'post_date': '2026-06-10',
+            'to_account': str(self.bank.pk), 'debit': '10',
+        })
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.context['errors'])
+
+        # Multi mode rejects placeholder & non-finite & non-integer ID
+        resp = self.client.post(f'/account/{self.bank.pk}/new/', {
+            'mode': 'multi', 'post_date': '2026-06-10',
+            'split_0_account': str(self.bank.pk), 'split_0_value': '-10',
+            'split_1_account': str(self.placeholder.pk), 'split_1_value': '10',
+        })
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.context['errors'])
+        self.assertEqual(Transaction.objects.count(), 0)
+
+    def test_account_edit_prevents_parent_cycles_and_bad_parent_id(self):
+        a = Account.objects.create(name='A', account_type=Account.ASSET)
+        b = Account.objects.create(name='B', account_type=Account.ASSET, parent=a)
+        c = Account.objects.create(name='C', account_type=Account.ASSET, parent=b)
+
+        # Indirect cycle: A -> B -> C -> A
+        resp = self.client.post(f'/accounts/{a.pk}/edit/', {
+            'name': 'A', 'account_type': Account.ASSET, 'parent': str(c.pk),
+        })
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.context['errors'])
+        a.refresh_from_db()
+        self.assertIsNone(a.parent)
+
+        # Non-integer parent ID
+        resp = self.client.post(f'/accounts/{a.pk}/edit/', {
+            'name': 'A', 'account_type': Account.ASSET, 'parent': 'not-int',
+        })
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.context['errors'])
+
+        # Defense-in-depth: full_path terminates even if DB has a forced cycle
+        Account.objects.filter(pk=a.pk).update(parent=c)
+        a.refresh_from_db()
+        self.assertIsInstance(a.full_path(), str)
+
+
 class AuthRedirectSsrfXmlSecurityTests(TestCase):
     def setUp(self):
         self.password = 'Str0ng!Pass#2026'

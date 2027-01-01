@@ -74,16 +74,17 @@
           <td class="amount">
             <input type="text" name="split_{{ forloop.counter0 }}_value"
                    class="value-input debit-input"
-                   value="{% if s.value_num > 0 %}{{ s.value_num|floatformat:2 }}{% endif %}"
+                   value="{% if s.value_num > 0 %}{{ s.value_num|edit_abs_dec }}{% endif %}"
                    placeholder="0.00" style="text-align:right;">
           </td>
           <td class="amount">
             <input type="text" name="split_{{ forloop.counter0 }}_value_credit"
                    class="value-input credit-input"
-                   value="{% if s.value_num < 0 %}{{ s.value_num|floatformat:2|slice:'1:' }}{% endif %}"
+                   value="{% if s.value_num < 0 %}{{ s.value_num|edit_abs_dec }}{% endif %}"
                    placeholder="0.00" style="text-align:right;">
           </td>
           <td style="text-align:center;">
+            <input type="hidden" name="split_{{ forloop.counter0 }}_id" value="{{ s.id }}">
             <input type="hidden" name="split_{{ forloop.counter0 }}_quantity"
                    class="qty-input"
                    value="{{ s.quantity_num|default:'' }}">

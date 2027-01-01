@@ -59,16 +59,18 @@
           <td style="padding:4px 6px;">
             <input type="text" name="split_{{ forloop.counter0 }}_value"
                    class="pi-debit" placeholder="0.00"
-                   value="{% if s.value_num > 0 %}{{ s.value_num|floatformat:2 }}{% endif %}"
+                   value="{% if s.value_num > 0 %}{{ s.value_num|edit_abs_dec }}{% endif %}"
                    style="width:100%;padding:4px 6px;font-size:.82rem;border:1px solid var(--border);border-radius:4px;text-align:right;">
           </td>
           <td style="padding:4px 6px;">
             <input type="text" name="split_{{ forloop.counter0 }}_value_credit"
                    class="pi-credit" placeholder="0.00"
-                   value="{% if s.value_num < 0 %}{{ s.value_num|floatformat:2|slice:'1:' }}{% endif %}"
+                   value="{% if s.value_num < 0 %}{{ s.value_num|edit_abs_dec }}{% endif %}"
                    style="width:100%;padding:4px 6px;font-size:.82rem;border:1px solid var(--border);border-radius:4px;text-align:right;">
           </td>
           <td style="padding:4px 2px;text-align:center;">
+            <input type="hidden" name="split_{{ forloop.counter0 }}_id" value="{{ s.id }}">
+            <input type="hidden" name="split_{{ forloop.counter0 }}_quantity" value="{{ s.quantity_num|default:'' }}">
             <button type="button" class="pi-remove"
                     style="background:none;border:none;color:var(--danger);cursor:pointer;font-size:.9rem;padding:2px 4px;">✕</button>
           </td>
