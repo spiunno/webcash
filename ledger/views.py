@@ -6,16 +6,37 @@ from decimal import Decimal
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib.auth import authenticate, login, logout
 from django.contrib.auth.decorators import login_required
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError
 from django.db import connection
 from django.db.models import Sum
 from django.contrib import messages
-from django.http import JsonResponse
+from django.http import HttpResponseNotAllowed, JsonResponse
+from django.utils.http import url_has_allowed_host_and_scheme
 
 from .models import Account, Transaction, Split, UserPreferences, Price, CURRENCIES, get_price, ImportJob, SystemSettings
 from .gnucash_import import import_file
 from .fineco_import import import_file as import_fineco_file
 from .amex_import import import_file as import_amex_file
 from .cedolino_import import import_file as import_cedolino_file
+
+
+_MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB
+_VALID_CURRENCY_CODES = {code for code, _ in CURRENCIES}
+_MIN_PRICE_DAYS = 1
+_MAX_PRICE_DAYS = 3650
+
+
+def _safe_redirect_url(request, candidate, fallback='dashboard'):
+    """Return candidate if it is a safe local/same-host URL, else fallback."""
+    url = (candidate or '').strip()
+    if url and url_has_allowed_host_and_scheme(
+        url,
+        allowed_hosts={request.get_host()},
+        require_https=request.is_secure(),
+    ):
+        return url
+    return fallback
 
 
 # ---------------------------------------------------------------------------
@@ -32,12 +53,15 @@ def login_view(request):
                             password=request.POST.get('password'))
         if user:
             login(request, user)
-            return redirect(request.GET.get('next', 'dashboard'))
+            next_url = request.POST.get('next') or request.GET.get('next', '')
+            return redirect(_safe_redirect_url(request, next_url, 'dashboard'))
         error = 'Invalid username or password.'
     return render(request, 'ledger/login.html', {'error': error})
 
 
 def logout_view(request):
+    if request.method != 'POST':
+        return HttpResponseNotAllowed(['POST'])
     logout(request)
     return redirect('login')
 
@@ -264,6 +288,9 @@ def _run_import_job(job_id, tmp_path):
 def import_gnucash(request):
     if request.method == 'POST' and request.FILES.get('gnucash_file'):
         uploaded = request.FILES['gnucash_file']
+        if uploaded.size > _MAX_UPLOAD_BYTES:
+            messages.error(request, 'File is too large (maximum 25 MB).')
+            return render(request, 'ledger/import.html', {'account_tree': _build_tree()})
         with tempfile.NamedTemporaryFile(delete=False, suffix='.gnucash') as tmp:
             for chunk in uploaded.chunks():
                 tmp.write(chunk)
@@ -366,6 +393,8 @@ def import_fineco(request):
             errors.append('Please choose a target credit card account.')
         if not uploaded:
             errors.append('Please choose a PDF file.')
+        elif uploaded.size > _MAX_UPLOAD_BYTES:
+            errors.append('File is too large (maximum 25 MB).')
 
         if not errors:
             with tempfile.NamedTemporaryFile(delete=False, suffix='.pdf') as tmp:
@@ -445,6 +474,8 @@ def import_amex(request):
             errors.append('Please choose a target credit card account.')
         if not uploaded:
             errors.append('Please choose a PDF file.')
+        elif uploaded.size > _MAX_UPLOAD_BYTES:
+            errors.append('File is too large (maximum 25 MB).')
 
         if not errors:
             with tempfile.NamedTemporaryFile(delete=False, suffix='.pdf') as tmp:
@@ -535,6 +566,8 @@ def import_cedolino(request):
             errors.append('Please choose a valid post date.')
         if not uploaded:
             errors.append('Please choose a PDF file.')
+        elif uploaded.size > _MAX_UPLOAD_BYTES:
+            errors.append('File is too large (maximum 25 MB).')
 
         if not errors:
             with tempfile.NamedTemporaryFile(delete=False, suffix='.pdf') as tmp:
@@ -565,30 +598,24 @@ def import_cedolino(request):
 @login_required
 def transaction_delete(request, txn_id):
     if request.method != 'POST':
-        from django.http import HttpResponseNotAllowed
         return HttpResponseNotAllowed(['POST'])
     txn = get_object_or_404(Transaction, pk=txn_id)
-    back = request.POST.get('back', '')
+    back = _safe_redirect_url(request, request.POST.get('back', ''), 'dashboard')
     if txn.splits.filter(reconciled=True).exists():
         messages.error(request, 'This transaction cannot be deleted because it contains reconciled splits.')
-        if back:
-            return redirect(back)
-        return redirect('dashboard')
-    txn.delete()
-    if back:
         return redirect(back)
-    return redirect('dashboard')
+    txn.delete()
+    return redirect(back)
 
 
 @login_required
 def transaction_duplicate(request, txn_id):
     if request.method != 'POST':
-        from django.http import HttpResponseNotAllowed
         return HttpResponseNotAllowed(['POST'])
     from datetime import date
     from django.db import transaction as db_transaction
     txn = get_object_or_404(Transaction, pk=txn_id)
-    back = request.POST.get('back', '')
+    back = _safe_redirect_url(request, request.POST.get('back', ''), 'dashboard')
     with db_transaction.atomic():
         new_txn = Transaction.objects.create(
             post_date=date.today(),
@@ -604,9 +631,7 @@ def transaction_duplicate(request, txn_id):
                 value_num=sp.value_num,
                 quantity_num=sp.quantity_num,
             )
-    if back:
-        return redirect(back)
-    return redirect('dashboard')
+    return redirect(back)
 
 
 # ---------------------------------------------------------------------------
@@ -620,7 +645,7 @@ def transaction_edit(request, txn_id):
     accts_qs = Account.objects if prefs.show_hidden_accounts else Account.objects.filter(hidden=False)
     all_accounts = sorted(accts_qs.select_related('parent'), key=lambda a: a.full_path().lower())
     account_tree = _build_tree()
-    back = request.GET.get('back', '')
+    back = request.POST.get('back') or request.GET.get('back', '')
 
     errors = []
     if request.method == 'POST':
@@ -692,7 +717,7 @@ def transaction_edit(request, txn_id):
             if request.GET.get('partial') or request.POST.get('partial'):
                 from django.http import JsonResponse
                 return JsonResponse({'ok': True})
-            return redirect(back or 'dashboard')
+            return redirect(_safe_redirect_url(request, back, 'dashboard'))
 
     splits = list(txn.splits.select_related('account').all())
     account_currencies = {str(acc.id): acc.commodity_mnemonic for acc in all_accounts}
@@ -1139,19 +1164,31 @@ def price_list(request):
 
 @login_required
 def update_prices_ajax(request):
-    from django.http import JsonResponse
+    from datetime import date as date_type, timedelta
+    import urllib.parse
+    import urllib.request
+
     if request.method != 'POST':
         return JsonResponse({'error': 'POST required'}, status=405)
-    base = request.POST.get('base', 'EUR').upper()
+
+    base = request.POST.get('base', 'EUR').strip().upper()
+    if base not in _VALID_CURRENCY_CODES:
+        return JsonResponse({'error': f'Invalid base currency: {base}'}, status=400)
+
     try:
         days = int(request.POST.get('days', '90'))
     except ValueError:
-        days = 90
-    from datetime import date as date_type, timedelta
-    import urllib.request, json
+        return JsonResponse({'error': 'Invalid days value'}, status=400)
+    if days < _MIN_PRICE_DAYS or days > _MAX_PRICE_DAYS:
+        return JsonResponse(
+            {'error': f'days must be between {_MIN_PRICE_DAYS} and {_MAX_PRICE_DAYS}'},
+            status=400,
+        )
+
     end_date = date_type.today()
     start_date = end_date - timedelta(days=days)
-    url = f'https://api.frankfurter.app/{start_date}..{end_date}?from={base}'
+    query = urllib.parse.urlencode({'from': base})
+    url = f'https://api.frankfurter.app/{start_date}..{end_date}?{query}'
     try:
         req = urllib.request.Request(url, headers={'User-Agent': 'WebCash/1.0'})
         with urllib.request.urlopen(req, timeout=30) as resp:
@@ -1766,13 +1803,17 @@ def profile(request):
                 messages.error(request, 'Current password is incorrect.')
             elif new1 != new2:
                 messages.error(request, 'New passwords do not match.')
-            elif len(new1) < 8:
-                messages.error(request, 'New password must be at least 8 characters.')
             else:
-                user.set_password(new1)
-                user.save()
-                update_session_auth_hash(request, user)
-                saved_section = 'password'
+                try:
+                    validate_password(new1, user=user)
+                except ValidationError as exc:
+                    for err in exc.messages:
+                        messages.error(request, err)
+                else:
+                    user.set_password(new1)
+                    user.save()
+                    update_session_auth_hash(request, user)
+                    saved_section = 'password'
 
         elif section == 'preferences':
             errors = _apply_preferences_post(prefs, request.POST)
