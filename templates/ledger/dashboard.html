@@ -9,6 +9,13 @@ window.CURRENT_TAB = {id:'dashboard', label:'Dashboard', url:'{% url "dashboard"
 {% block content %}
 <div id="dashboard-widgets"></div>
 
+{% if missing_prices %}
+<div class="message error" style="margin-bottom:14px;">
+  Missing exchange rates for <strong>{{ missing_prices|join:", " }}</strong> — those accounts are excluded from {{ base_currency }} totals.
+  <a href="{% url 'price_list' %}" style="color:inherit;text-decoration:underline;margin-left:6px;">Update prices</a>
+</div>
+{% endif %}
+
 <div class="summary-grid">
   <div class="summary-card">
     <div class="label">Net Worth</div>
