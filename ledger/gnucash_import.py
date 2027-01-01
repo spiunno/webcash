@@ -5,10 +5,20 @@ GnuCash XML uses the GnuCash namespace (gnc:) and stores values as
 numerator/denominator pairs, e.g. <split:value>-5000/100</split:value>.
 """
 import gzip
+import re
 import uuid
 from decimal import Decimal
 from datetime import date
-from xml.etree import ElementTree as ET
+
+try:
+    from defusedxml import ElementTree as ET
+    _HAS_DEFUSEDXML = True
+except ImportError:
+    from xml.etree import ElementTree as ET
+    _HAS_DEFUSEDXML = False
+
+MAX_XML_BYTES = 100 * 1024 * 1024  # 100 MB decompressed safety limit
+_FORBIDDEN_XML_DECL = re.compile(rb'<!\s*(DOCTYPE|ENTITY)\b', re.IGNORECASE)
 
 from .models import Account, Transaction, Split
 
@@ -66,6 +76,34 @@ def _open_file(path):
     return open(path, 'rb')
 
 
+def _read_bounded_xml_bytes(path, max_bytes=MAX_XML_BYTES):
+    """Read plain or gzip-compressed XML up to max_bytes to prevent gzip bombs."""
+    chunks = []
+    total = 0
+    with _open_file(path) as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(
+                    f'GnuCash XML exceeds maximum allowed decompressed size ({max_bytes // (1024 * 1024)} MB).'
+                )
+            chunks.append(chunk)
+    return b''.join(chunks)
+
+
+def _parse_xml_root(path, max_bytes=MAX_XML_BYTES):
+    """Parse XML safely, rejecting DTD/entity expansion and oversized files."""
+    raw = _read_bounded_xml_bytes(path, max_bytes=max_bytes)
+    if _FORBIDDEN_XML_DECL.search(raw):
+        raise ValueError('XML DOCTYPE/ENTITY declarations are not allowed.')
+    if _HAS_DEFUSEDXML:
+        return ET.fromstring(raw, forbid_dtd=True, forbid_entities=True, forbid_external=True)
+    return ET.fromstring(raw)
+
+
 def import_file(path, progress_cb=None):
     """
     Import a GnuCash XML file. Returns a dict with counts of
@@ -77,10 +115,7 @@ def import_file(path, progress_cb=None):
         if progress_cb:
             progress_cb(phase, current, total)
 
-    with _open_file(path) as f:
-        tree = ET.parse(f)
-
-    root = tree.getroot()
+    root = _parse_xml_root(path)
     book = root.find('gnc:book', NS)
     if book is None:
         raise ValueError('No gnc:book element found — not a valid GnuCash XML file.')

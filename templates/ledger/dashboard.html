@@ -1,5 +1,5 @@
 {% extends 'ledger/base.html' %}
-{% load ledger_tags %}
+{% load static ledger_tags %}
 {% block title %}Dashboard — WebCash{% endblock %}
 {% block tab_script %}
 window.CURRENT_TAB = {id:'dashboard', label:'Dashboard', url:'{% url "dashboard" %}', closeable:true};
@@ -87,7 +87,7 @@ window.CURRENT_TAB = {id:'dashboard', label:'Dashboard', url:'{% url "dashboard"
   {% endif %}
 </div>
 
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.2/dist/chart.umd.min.js"></script>
+<script src="{% static 'ledger/chart.umd.min.js' %}"></script>
 <script>
 const CFG_KEY  = 'webcash_nw_configs_v1';
 const DATA_URL = '{% url "networth_report_data" %}';

@@ -874,3 +874,155 @@ class TransactionAtomicityAndValidationTests(TestCase):
         Account.objects.filter(pk=a.pk).update(parent=c)
         a.refresh_from_db()
         self.assertIsInstance(a.full_path(), str)
+
+
+class AuthRedirectSsrfXmlSecurityTests(TestCase):
+    def setUp(self):
+        self.password = 'Str0ng!Pass#2026'
+        self.user = User.objects.create_user('hardened', password=self.password)
+        self.bank = Account.objects.create(name='Bank', account_type=Account.BANK)
+        self.food = Account.objects.create(name='Food', account_type=Account.EXPENSE)
+        self.txn = Transaction.objects.create(post_date=date(2026, 5, 1), description='Lunch', currency='EUR')
+        Split.objects.create(transaction=self.txn, account=self.bank, value_num=Decimal('-15.00'))
+        Split.objects.create(transaction=self.txn, account=self.food, value_num=Decimal('15.00'))
+
+    def test_login_blocks_external_open_redirects(self):
+        for evil in ('https://evil.example/phish', '//evil.example/phish', 'http://evil.example'):
+            resp = self.client.post(
+                f'/login/?next={evil}',
+                {'username': 'hardened', 'password': self.password},
+            )
+            self.assertRedirects(resp, '/')
+            self.client.logout()
+
+    def test_login_allows_local_next_redirect(self):
+        resp = self.client.post(
+            '/login/?next=/accounts/',
+            {'username': 'hardened', 'password': self.password},
+        )
+        self.assertRedirects(resp, '/accounts/')
+
+    def test_transaction_mutations_block_external_back_redirect(self):
+        self.client.force_login(self.user)
+        resp = self.client.post(
+            f'/transaction/{self.txn.pk}/duplicate/',
+            {'back': 'https://evil.example/steal'},
+        )
+        self.assertRedirects(resp, '/')
+
+        resp = self.client.post(
+            f'/transaction/{self.txn.pk}/edit/',
+            {
+                'back': '//evil.example/steal',
+                'post_date': '2026-05-01',
+                'description': 'Lunch edited',
+                'split_0_account': str(self.bank.pk),
+                'split_0_value': '-15.00',
+                'split_0_memo': '',
+                'split_1_account': str(self.food.pk),
+                'split_1_value': '15.00',
+                'split_1_memo': '',
+            },
+        )
+        self.assertRedirects(resp, '/')
+
+        resp = self.client.post(
+            f'/transaction/{self.txn.pk}/delete/',
+            {'back': 'https://evil.example/steal'},
+        )
+        self.assertRedirects(resp, '/')
+
+    def test_logout_requires_post(self):
+        self.client.force_login(self.user)
+        get_resp = self.client.get('/logout/')
+        self.assertEqual(get_resp.status_code, 405)
+        # User should still be authenticated after GET /logout/
+        self.assertEqual(self.client.get('/').status_code, 200)
+
+        post_resp = self.client.post('/logout/')
+        self.assertRedirects(post_resp, '/login/')
+        self.assertNotIn('_auth_user_id', self.client.session)
+
+    def test_profile_password_change_enforces_validators(self):
+        self.client.force_login(self.user)
+        # '12345678' is >= 8 chars but fails NumericPasswordValidator / CommonPasswordValidator
+        resp = self.client.post('/profile/', {
+            'section': 'password',
+            'current_password': self.password,
+            'new_password1': '12345678',
+            'new_password2': '12345678',
+        })
+        self.assertEqual(resp.status_code, 200)
+        self.assertIsNone(resp.context['saved_section'])
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.check_password(self.password))
+
+        # Strong password succeeds
+        new_pw = 'An0ther!Valid#Pass99'
+        resp = self.client.post('/profile/', {
+            'section': 'password',
+            'current_password': self.password,
+            'new_password1': new_pw,
+            'new_password2': new_pw,
+        })
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.context['saved_section'], 'password')
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.check_password(new_pw))
+
+    def test_update_prices_ajax_validates_currency_and_days(self):
+        self.client.force_login(self.user)
+        for payload in (
+            {'base': 'EUR&to=USD', 'days': '30'},
+            {'base': 'XXX', 'days': '30'},
+            {'base': 'EUR', 'days': '0'},
+            {'base': 'EUR', 'days': '999999'},
+            {'base': 'EUR', 'days': 'abc'},
+        ):
+            resp = self.client.post('/prices/update/', payload)
+            self.assertEqual(resp.status_code, 400, f'Expected 400 for {payload}')
+
+    def test_update_prices_command_validates_currency_and_days(self):
+        from django.core.management import call_command
+        from django.core.management.base import CommandError
+
+        with self.assertRaises(CommandError):
+            call_command('update_prices', base='INVALID', days=30)
+        with self.assertRaises(CommandError):
+            call_command('update_prices', base='EUR', days=5000)
+        with self.assertRaises(CommandError):
+            call_command('update_prices', base='EUR', days=0)
+
+    def test_gnucash_xml_rejects_doctype_entity_and_gzip_bomb(self):
+        import gzip
+        import tempfile
+        from pathlib import Path
+        from ledger.gnucash_import import _parse_xml_root
+
+        xxe_xml = (
+            b'<?xml version="1.0"?>'
+            b'<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>'
+            b'<gnc-v2>&xxe;</gnc-v2>'
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            xxe_path = Path(tmpdir) / 'xxe.gnucash'
+            xxe_path.write_bytes(xxe_xml)
+            with self.assertRaises(ValueError):
+                _parse_xml_root(str(xxe_path))
+
+            bomb_path = Path(tmpdir) / 'bomb.gnucash'
+            with gzip.open(bomb_path, 'wb') as gz:
+                gz.write(b'A' * (256 * 1024))
+            with self.assertRaises(ValueError):
+                _parse_xml_root(str(bomb_path), max_bytes=1024)
+
+    def test_external_links_and_vendored_chartjs(self):
+        self.client.force_login(self.user)
+        prices_resp = self.client.get('/prices/')
+        self.assertContains(prices_resp, 'rel="noopener noreferrer"')
+
+        for url in ('/', '/reports/networth/', '/reports/income/'):
+            resp = self.client.get(url)
+            self.assertEqual(resp.status_code, 200)
+            self.assertContains(resp, 'chart.umd.min.js')
+            self.assertNotContains(resp, 'cdn.jsdelivr.net')

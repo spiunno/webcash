@@ -1,4 +1,5 @@
 {% extends "ledger/base.html" %}
+{% load static %}
 
 {% block title %}{{ mode_label }} Chart — WebCash{% endblock %}
 
@@ -448,7 +449,7 @@ function toggleSavePanel() {
   });
 })();
 </script>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.2/dist/chart.umd.min.js"></script>
+<script src="{% static 'ledger/chart.umd.min.js' %}"></script>
 <script>
 var chart   = null;
 var lastData = null;

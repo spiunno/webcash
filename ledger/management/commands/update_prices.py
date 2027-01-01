@@ -1,9 +1,14 @@
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 from decimal import Decimal
+import urllib.parse
 import urllib.request
 import json
 from datetime import date, timedelta
-from ledger.models import Price
+from ledger.models import CURRENCIES, Price
+
+_VALID_CURRENCY_CODES = {code for code, _ in CURRENCIES}
+_MIN_PRICE_DAYS = 1
+_MAX_PRICE_DAYS = 3650
 
 
 class Command(BaseCommand):
@@ -17,10 +22,15 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         days = options['days']
-        base = options['base'].upper()
+        base = options['base'].strip().upper()
+        if base not in _VALID_CURRENCY_CODES:
+            raise CommandError(f'Invalid base currency: {base}')
+        if days < _MIN_PRICE_DAYS or days > _MAX_PRICE_DAYS:
+            raise CommandError(f'--days must be between {_MIN_PRICE_DAYS} and {_MAX_PRICE_DAYS}')
         end_date = date.today()
         start_date = end_date - timedelta(days=days)
-        url = f'https://api.frankfurter.app/{start_date}..{end_date}?from={base}'
+        query = urllib.parse.urlencode({'from': base})
+        url = f'https://api.frankfurter.app/{start_date}..{end_date}?{query}'
         self.stdout.write(f'Downloading {base} rates {start_date} → {end_date}…')
         try:
             req = urllib.request.Request(url, headers={'User-Agent': 'WebCash/1.0'})

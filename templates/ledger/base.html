@@ -29,7 +29,10 @@
         <a href="{% url 'import_amex' %}">Import American Express statement (PDF)…</a>
         <a href="{% url 'import_cedolino' %}">Import payslip / cedolino (PDF)…</a>
         <div class="menu-sep"></div>
-        <a href="{% url 'logout' %}">Sign out</a>
+        <form method="post" action="{% url 'logout' %}" style="margin:0;">
+          {% csrf_token %}
+          <button type="submit">Sign out</button>
+        </form>
       </div>
     </div>
 
@@ -74,7 +77,10 @@
         <a href="/admin/">Django Admin</a>
         {% endif %}
         <div class="menu-sep"></div>
-        <a href="{% url 'logout' %}">Logout</a>
+        <form method="post" action="{% url 'logout' %}" style="margin:0;">
+          {% csrf_token %}
+          <button type="submit">Logout</button>
+        </form>
       </div>
     </div>
   </div>
