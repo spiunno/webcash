@@ -8,13 +8,14 @@ class MaintenanceModeMiddleware:
     """Block non-staff access with HTTP 503 when SystemSettings.maintenance_mode is enabled."""
 
     _EXEMPT_PREFIXES = ('/login/', '/logout/', '/admin/', '/static/')
+    _EXEMPT_EXACT = ('/health', '/health/')
 
     def __init__(self, get_response):
         self.get_response = get_response
 
     def __call__(self, request):
         path = request.path_info or request.path
-        if any(path.startswith(prefix) for prefix in self._EXEMPT_PREFIXES):
+        if path in self._EXEMPT_EXACT or any(path.startswith(prefix) for prefix in self._EXEMPT_PREFIXES):
             return self.get_response(request)
 
         user = getattr(request, 'user', None)
