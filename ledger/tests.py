@@ -1141,3 +1141,146 @@ class ReconciliationSecurityAndBalanceTests(TestCase):
         self.s_sub.refresh_from_db()
         self.assertTrue(self.s_bank.reconciled)
         self.assertTrue(self.s_sub.reconciled)
+
+
+class MultiCurrencyAggregationTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user('fxuser', password='testpassword123')
+        self.client.force_login(self.user)
+        sys_cfg = SystemSettings.get()
+        sys_cfg.base_currency = 'EUR'
+        sys_cfg.save()
+
+        self.assets_hdr = Account.objects.create(
+            name='Assets', account_type=Account.ASSET, commodity_mnemonic='EUR', placeholder=True,
+        )
+        self.eur_bank = Account.objects.create(
+            name='EUR Bank', account_type=Account.BANK, commodity_mnemonic='EUR', parent=self.assets_hdr,
+        )
+        self.usd_bank = Account.objects.create(
+            name='USD Bank', account_type=Account.BANK, commodity_mnemonic='USD', parent=self.assets_hdr,
+        )
+        self.jpy_cash = Account.objects.create(
+            name='JPY Cash', account_type=Account.CASH, commodity_mnemonic='JPY', parent=self.assets_hdr,
+        )
+        self.exp_hdr = Account.objects.create(
+            name='Expenses', account_type=Account.EXPENSE, commodity_mnemonic='EUR', placeholder=True,
+        )
+        self.eur_food = Account.objects.create(
+            name='Food', account_type=Account.EXPENSE, commodity_mnemonic='EUR', parent=self.exp_hdr,
+        )
+        self.jpy_travel = Account.objects.create(
+            name='Japan Trip', account_type=Account.EXPENSE, commodity_mnemonic='JPY', parent=self.exp_hdr,
+        )
+        self.income = Account.objects.create(
+            name='Income', account_type=Account.INCOME, commodity_mnemonic='EUR',
+        )
+
+        # 1 USD = 0.80 EUR
+        Price.objects.create(
+            commodity_mnemonic='USD', currency='EUR',
+            date=date(2026, 1, 1), value_num=Decimal('0.800000'),
+        )
+
+    def test_dashboard_converts_currencies_and_warns_missing_prices(self):
+        t1 = Transaction.objects.create(post_date=date(2026, 1, 10), description='EUR deposit', currency='EUR')
+        Split.objects.create(transaction=t1, account=self.eur_bank, value_num=Decimal('1000.00'))
+        Split.objects.create(transaction=t1, account=self.income, value_num=Decimal('-1000.00'))
+
+        t2 = Transaction.objects.create(post_date=date(2026, 1, 10), description='USD deposit', currency='USD')
+        Split.objects.create(transaction=t2, account=self.usd_bank, value_num=Decimal('100.00'))
+        Split.objects.create(transaction=t2, account=self.income, value_num=Decimal('-100.00'), quantity_num=Decimal('-80.00'))
+
+        t3 = Transaction.objects.create(post_date=date(2026, 1, 10), description='JPY cash', currency='JPY')
+        Split.objects.create(transaction=t3, account=self.jpy_cash, value_num=Decimal('10000.00'))
+        Split.objects.create(transaction=t3, account=self.income, value_num=Decimal('-10000.00'), quantity_num=Decimal('0.00'))
+
+        resp = self.client.get('/')
+        self.assertEqual(resp.status_code, 200)
+        # 1000 EUR + (100 USD * 0.80) = 1080 EUR; unpriced JPY excluded & flagged
+        self.assertEqual(resp.context['assets'], Decimal('1080.00'))
+        self.assertEqual(resp.context['missing_prices'], ['JPY/EUR'])
+        self.assertContains(resp, 'JPY/EUR')
+
+    def test_accounts_overview_converts_children_into_placeholder_parent(self):
+        t1 = Transaction.objects.create(post_date=date(2026, 1, 10), description='EUR', currency='EUR')
+        Split.objects.create(transaction=t1, account=self.eur_bank, value_num=Decimal('500.00'))
+        Split.objects.create(transaction=t1, account=self.income, value_num=Decimal('-500.00'))
+
+        t2 = Transaction.objects.create(post_date=date(2026, 1, 10), description='USD', currency='USD')
+        Split.objects.create(transaction=t2, account=self.usd_bank, value_num=Decimal('100.00'))
+        Split.objects.create(transaction=t2, account=self.income, value_num=Decimal('-100.00'), quantity_num=Decimal('-80.00'))
+
+        t3 = Transaction.objects.create(post_date=date(2026, 1, 10), description='JPY', currency='JPY')
+        Split.objects.create(transaction=t3, account=self.jpy_cash, value_num=Decimal('10000.00'))
+        Split.objects.create(transaction=t3, account=self.income, value_num=Decimal('-10000.00'), quantity_num=Decimal('0.00'))
+
+        resp = self.client.get('/accounts/')
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.context['missing_prices'], ['JPY/EUR'])
+
+        by_id = {row['account'].pk: row['account'] for row in resp.context['flat']}
+        # Assets placeholder rolls up 500 EUR + 100 USD * 0.80 = 580 EUR
+        self.assertEqual(by_id[self.assets_hdr.pk].cum_balance, Decimal('580.00'))
+        self.assertContains(resp, '580.00')
+        self.assertContains(resp, 'JPY/EUR')
+
+    def test_networth_report_data_converts_and_reports_missing_prices(self):
+        t1 = Transaction.objects.create(post_date=date(2026, 1, 5), description='EUR', currency='EUR')
+        Split.objects.create(transaction=t1, account=self.eur_bank, value_num=Decimal('500.00'))
+        Split.objects.create(transaction=t1, account=self.income, value_num=Decimal('-500.00'))
+
+        t2 = Transaction.objects.create(post_date=date(2026, 1, 5), description='USD', currency='USD')
+        Split.objects.create(transaction=t2, account=self.usd_bank, value_num=Decimal('100.00'))
+        Split.objects.create(transaction=t2, account=self.income, value_num=Decimal('-100.00'), quantity_num=Decimal('-80.00'))
+
+        t3 = Transaction.objects.create(post_date=date(2026, 1, 5), description='JPY', currency='JPY')
+        Split.objects.create(transaction=t3, account=self.jpy_cash, value_num=Decimal('10000.00'))
+        Split.objects.create(transaction=t3, account=self.income, value_num=Decimal('-10000.00'), quantity_num=Decimal('0.00'))
+
+        ids = f'{self.eur_bank.pk},{self.usd_bank.pk},{self.jpy_cash.pk}'
+        resp = self.client.get(
+            f'/reports/networth/data/?start=2026-01-31&end=2026-01-31&step=month&currency=EUR&accounts={ids}'
+        )
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertEqual(data['assets'], [580.0])
+        self.assertEqual(data['net_worth'], [580.0])
+        self.assertEqual(data['missing_prices'], ['JPY/EUR'])
+
+    def test_flow_report_nets_refunds_and_reports_missing_prices(self):
+        # Month 1: +100 EUR spent on Food
+        t1 = Transaction.objects.create(post_date=date(2026, 1, 15), description='Groceries', currency='EUR')
+        Split.objects.create(transaction=t1, account=self.eur_food, value_num=Decimal('100.00'))
+        Split.objects.create(transaction=t1, account=self.eur_bank, value_num=Decimal('-100.00'))
+
+        # Month 2: -30 EUR refund on Food (nets total to 70, NOT 130)
+        t2 = Transaction.objects.create(post_date=date(2026, 2, 10), description='Refund', currency='EUR')
+        Split.objects.create(transaction=t2, account=self.eur_food, value_num=Decimal('-30.00'))
+        Split.objects.create(transaction=t2, account=self.eur_bank, value_num=Decimal('30.00'))
+
+        # Month 1: unpriced JPY expense
+        t3 = Transaction.objects.create(post_date=date(2026, 1, 20), description='Ramen', currency='JPY')
+        Split.objects.create(transaction=t3, account=self.jpy_travel, value_num=Decimal('2000.00'))
+        Split.objects.create(transaction=t3, account=self.jpy_cash, value_num=Decimal('-2000.00'))
+
+        ids = f'{self.eur_food.pk},{self.jpy_travel.pk}'
+        resp = self.client.get(
+            f'/reports/expense/data/?start=2026-01-01&end=2026-02-28&step=month&currency=EUR&accounts={ids}'
+        )
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertEqual(data['missing_prices'], ['JPY/EUR'])
+        cats = {c['name']: c for c in data['categories']}
+        self.assertEqual(cats['Food']['data'], [100.0, -30.0])
+        self.assertEqual(cats['Food']['total'], 70.0)
+        self.assertEqual(cats['Japan Trip']['total'], 0.0)
+
+    def test_report_templates_enable_sub_button_on_placeholders_and_have_warning_banner(self):
+        for url in ('/reports/networth/', '/reports/expense/', '/reports/income/'):
+            resp = self.client.get(url)
+            self.assertEqual(resp.status_code, 200)
+            html = resp.content.decode()
+            self.assertIn('id="rpt-missing-prices"', html)
+            self.assertNotIn('if (children.length && !a.placeholder)', html)
+            self.assertIn('if (children.length)', html)

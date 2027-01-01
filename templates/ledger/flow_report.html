@@ -143,6 +143,8 @@ window.CURRENT_TAB = {
       <div id="print-header-meta"  class="print-header-meta"></div>
     </div>
 
+    <div id="rpt-missing-prices" class="message error" style="display:none;margin-bottom:12px;"></div>
+
     <div class="card">
       <div class="rpt-output-header">
         <div class="rpt-output-left">
@@ -256,7 +258,7 @@ function renderNode(a, depth) {
     h += `<input type="checkbox" data-id="${aid}"${checked} onchange="toggleAcct(${aid},this.checked)">`;
   }
   h += `<span class="acct-name" title="${escHtml(a.type)} · ${escHtml(a.commodity)}">${escHtml(a.name)}</span>`;
-  if (children.length && !a.placeholder) {
+  if (children.length) {
     h += `<button class="btn-link" onclick="selectChildren(${aid})" title="Select all descendants">+sub</button>`;
   }
   h += `</div>`;
@@ -520,6 +522,16 @@ function toPercent(cats, n) {
 function renderOutput(data) {
   document.getElementById('rpt-output').style.display = '';
   document.getElementById('rpt-output-title').textContent = data.title;
+  const warnEl = document.getElementById('rpt-missing-prices');
+  if (warnEl) {
+    if (data.missing_prices && data.missing_prices.length) {
+      warnEl.textContent = `Missing exchange rates (excluded from totals): ${data.missing_prices.join(', ')}. Update prices in Price Database.`;
+      warnEl.style.display = '';
+    } else {
+      warnEl.textContent = '';
+      warnEl.style.display = 'none';
+    }
+  }
   updatePrintHeader(data);
   const cur    = data.reportCurrency || data.currency;
   const yMode  = getYMode();
