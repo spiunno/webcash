@@ -33,12 +33,17 @@ against the same account/date is therefore a no-op.
 """
 import re
 import uuid
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 
 import pdfplumber
 
-from .fineco_import import _get_or_create_imbalance_account, _suggest_counterpart_account
-from .models import Split, Transaction
+from .importers.common import (
+    create_two_split_transaction,
+    get_or_create_imbalance_account as _get_or_create_imbalance_account,
+    parse_italian_amount as _parse_amount,
+    suggest_counterpart_account as _suggest_counterpart_account,
+)
+from .models import Transaction
 
 CEDOLINO_NAMESPACE = uuid.NAMESPACE_URL
 
@@ -75,16 +80,6 @@ LINE_SPECS = [
 ]
 
 COLUMN_FOR_KIND = {EARNING: "competenze", DEDUCTION: "trattenute"}
-
-
-def _parse_amount(amount_str):
-    """Convert an Italian-format amount (e.g. '1.234,56') to a Decimal, or None."""
-    if not amount_str or not amount_str.strip():
-        return None
-    try:
-        return Decimal(amount_str.replace(".", "").replace(",", "."))
-    except InvalidOperation:
-        return None
 
 
 def _group_lines(words):
@@ -200,7 +195,7 @@ def extract_rows(pdf_path):
                     if amount is not None:
                         found[key] = {"key": key, "label": label, "kind": kind,
                                       "amount": amount, "raw": text.strip()}
-                    break
+                        break
 
     # Preserve the LINE_SPECS order for a predictable register/progress display.
     return [found[key] for key, *_ in LINE_SPECS if key in found]
@@ -266,11 +261,16 @@ def import_file(pdf_path, account, post_date, progress_cb=None):
             counterpart = _get_or_create_imbalance_account(currency)
             stats["uncategorized"] += 1
 
-        txn = Transaction.objects.create(
-            guid=guid, post_date=post_date, description=description, currency=currency,
+        create_two_split_transaction(
+            guid=guid,
+            post_date=post_date,
+            description=description,
+            currency=currency,
+            primary_account=account,
+            primary_amount=hub_value,
+            counterpart_account=counterpart,
+            primary_memo=row["raw"],
         )
-        Split.objects.create(transaction=txn, account=account, value_num=hub_value, memo=row["raw"])
-        Split.objects.create(transaction=txn, account=counterpart, value_num=-hub_value)
         stats["transactions_created"] += 1
 
         _cb("Importing payslip", i + 1, total)

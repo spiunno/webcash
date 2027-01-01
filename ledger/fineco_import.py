@@ -16,18 +16,23 @@ row's fields — re-importing the same statement is therefore a no-op.
 """
 import re
 import uuid
-from datetime import date
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 
 import pdfplumber
 
-from .models import Account, Split, Transaction
+from .importers.common import (
+    create_two_split_transaction,
+    get_or_create_imbalance_account as _get_or_create_imbalance_account,
+    parse_italian_amount as _parse_amount,
+    parse_short_date as _parse_short_date,
+    suggest_counterpart_account as _suggest_counterpart_account,
+)
+from .models import Transaction
 
 FINECO_NAMESPACE = uuid.NAMESPACE_URL
 
 DATE_PATTERN = re.compile(r"^(\d{2}\.\d{2}\.\d{2})\s+(\d{2}\.\d{2}\.\d{2})\s+")
 AMOUNT_AT_START = re.compile(r"^(\d[\d.]*,\d{2})(?:\s+(\d[\d.]*,\d{2}))?\s+(.*)")
-AMOUNT_ONLY = re.compile(r"^(\d[\d.]*,\d{2})\s+(.*)")
 DATE_TOKEN = re.compile(r"^\d{2}\.\d{2}\.\d{2}$")
 AMOUNT_TOKEN = re.compile(r"^\d[\d.]*,\d{2}$")
 
@@ -129,11 +134,7 @@ def _parse_movimenti_lines(lines):
                 else:
                     uscite, descrizione = amt1, desc
             else:
-                entrate_match = AMOUNT_ONLY.match(rest)
-                if entrate_match:
-                    entrate, descrizione = entrate_match.groups()
-                else:
-                    descrizione = rest
+                descrizione = rest
 
             rows.append({
                 "data_operazione": m.group(1),
@@ -153,12 +154,22 @@ def _parse_movimenti_lines(lines):
 
 
 def _fix_amounts_with_positions(pdf, rows):
-    """Use word x-coordinates to correctly assign single amounts to uscite/entrate."""
+    """Use word x-coordinates within the Movimenti section to assign single amounts to uscite/entrate."""
     entrate_x = None
     for page in pdf.pages:
+        lines_by_y = {}
         for w in page.extract_words():
-            if w["text"] == "ENTRATE":
-                entrate_x = float(w["x0"])
+            y_key = round(float(w["top"]) / 3)
+            lines_by_y.setdefault(y_key, []).append(w)
+        for y_key in sorted(lines_by_y.keys()):
+            line_words = sorted(lines_by_y[y_key], key=lambda w: float(w["x0"]))
+            line_text = " ".join(w["text"] for w in line_words)
+            if re.match(r"^DATA\s+DATA\s+USCITE\s+ENTRATE", line_text):
+                for w in line_words:
+                    if w["text"] == "ENTRATE":
+                        entrate_x = float(w["x0"])
+                        break
+            if entrate_x is not None:
                 break
         if entrate_x is not None:
             break
@@ -167,6 +178,7 @@ def _fix_amounts_with_positions(pdf, rows):
 
     entrate_threshold = entrate_x - 10
     row_index = 0
+    in_movimenti = False
 
     for page in pdf.pages:
         lines_by_y = {}
@@ -176,6 +188,21 @@ def _fix_amounts_with_positions(pdf, rows):
 
         for y_key in sorted(lines_by_y.keys()):
             line_words = sorted(lines_by_y[y_key], key=lambda w: float(w["x0"]))
+            line_text = " ".join(w["text"] for w in line_words)
+
+            if "Movimenti" in line_text and "Numero Conto" in line_text:
+                in_movimenti = True
+                continue
+            if not in_movimenti and re.match(r"^DATA\s+DATA\s+USCITE\s+ENTRATE", line_text):
+                in_movimenti = True
+                continue
+            if not in_movimenti:
+                continue
+            if any(marker in line_text for marker in SECTION_END_MARKERS):
+                if "Saldo finale" in line_text:
+                    in_movimenti = False
+                continue
+
             if len(line_words) < 3:
                 continue
             if not (DATE_TOKEN.match(line_words[0]["text"]) and DATE_TOKEN.match(line_words[1]["text"])):
@@ -330,49 +357,6 @@ def _validate_card_totals(rows, totals):
     return warnings
 
 
-def _parse_short_date(short_date):
-    """Convert 'DD.MM.YY' to a date object."""
-    day, month, year = short_date.split(".")
-    year_full = int(year) + (2000 if int(year) < 50 else 1900)
-    return date(year_full, int(month), int(day))
-
-
-def _parse_amount(amount_str):
-    """Convert Italian-format amount (e.g. '1.234,56') to Decimal, or None if blank."""
-    if not amount_str or not amount_str.strip():
-        return None
-    try:
-        return Decimal(amount_str.replace(".", "").replace(",", "."))
-    except InvalidOperation:
-        return None
-
-
-def _suggest_counterpart_account(account, description):
-    """Reuse the counterpart account from a past transaction with the same description."""
-    if not description:
-        return None
-    candidates = (
-        Split.objects
-        .filter(account=account, transaction__description__iexact=description)
-        .prefetch_related('transaction__splits__account')
-        .order_by('-transaction__post_date')
-    )
-    for split in candidates:
-        others = [s for s in split.transaction.splits.all() if s.account_id != account.pk]
-        if len(others) == 1:
-            return others[0].account
-    return None
-
-
-def _get_or_create_imbalance_account(currency):
-    account, _ = Account.objects.get_or_create(
-        name=f'Imbalance-{currency}',
-        parent=None,
-        defaults=dict(account_type=Account.EXPENSE, commodity_mnemonic=currency),
-    )
-    return account
-
-
 def _import_checking_rows(rows, account, stats, _cb):
     currency = account.commodity_mnemonic
     _cb('Importing checking transactions', 0, len(rows))
@@ -381,7 +365,7 @@ def _import_checking_rows(rows, account, stats, _cb):
     for i, row in enumerate(rows):
         entrate_amt = _parse_amount(row['entrate'])
         uscite_amt = _parse_amount(row['uscite'])
-        amount = entrate_amt if entrate_amt is not None else -(uscite_amt or Decimal('0'))
+        amount = (entrate_amt or Decimal('0')) - (uscite_amt or Decimal('0'))
 
         description = row['descrizione'].strip()
         post_date = _parse_short_date(row['data_operazione'])
@@ -411,11 +395,15 @@ def _import_checking_rows(rows, account, stats, _cb):
             counterpart = _get_or_create_imbalance_account(currency)
             stats['uncategorized'] += 1
 
-        txn = Transaction.objects.create(
-            guid=guid, post_date=post_date, description=description, currency=currency,
+        create_two_split_transaction(
+            guid=guid,
+            post_date=post_date,
+            description=description,
+            currency=currency,
+            primary_account=account,
+            primary_amount=amount,
+            counterpart_account=counterpart,
         )
-        Split.objects.create(transaction=txn, account=account, value_num=amount)
-        Split.objects.create(transaction=txn, account=counterpart, value_num=-amount)
         stats['transactions_created'] += 1
 
         _cb('Importing checking transactions', i + 1, len(rows))
@@ -458,11 +446,16 @@ def _import_card_rows(rows, account, stats, _cb):
             counterpart = _get_or_create_imbalance_account(currency)
             stats['card_uncategorized'] += 1
 
-        txn = Transaction.objects.create(
-            guid=guid, post_date=post_date, description=description, currency=currency,
+        create_two_split_transaction(
+            guid=guid,
+            post_date=post_date,
+            description=description,
+            currency=currency,
+            primary_account=account,
+            primary_amount=-amount,
+            counterpart_account=counterpart,
+            primary_memo=row['carta'],
         )
-        Split.objects.create(transaction=txn, account=account, value_num=-amount, memo=row['carta'])
-        Split.objects.create(transaction=txn, account=counterpart, value_num=amount)
         stats['card_transactions_created'] += 1
 
         _cb('Importing card transactions', i + 1, len(rows))

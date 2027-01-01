@@ -1141,3 +1141,203 @@ class ReconciliationSecurityAndBalanceTests(TestCase):
         self.s_sub.refresh_from_db()
         self.assertTrue(self.s_bank.reconciled)
         self.assertTrue(self.s_sub.reconciled)
+
+
+class PdfImporterTests(TestCase):
+    def setUp(self):
+        self.bank = Account.objects.create(name='Fineco Bank', account_type=Account.BANK, commodity_mnemonic='EUR')
+        self.card = Account.objects.create(name='Amex Card', account_type=Account.CREDIT, commodity_mnemonic='EUR')
+        self.hub = Account.objects.create(name='Payroll Clearing', account_type=Account.ASSET, commodity_mnemonic='EUR')
+        self.usd_exp = Account.objects.create(name='US SaaS', account_type=Account.EXPENSE, commodity_mnemonic='USD')
+        self.food = Account.objects.create(name='Groceries', account_type=Account.EXPENSE, commodity_mnemonic='EUR')
+
+    def test_suggest_counterpart_ignores_imbalance_accounts(self):
+        from ledger.importers.common import get_or_create_imbalance_account, suggest_counterpart_account
+
+        imb = get_or_create_imbalance_account('EUR')
+        t1 = Transaction.objects.create(post_date=date(2026, 1, 1), description='Mystery Merchant', currency='EUR')
+        Split.objects.create(transaction=t1, account=self.bank, value_num=Decimal('-12.00'))
+        Split.objects.create(transaction=t1, account=imb, value_num=Decimal('12.00'))
+
+        # Must NOT suggest Imbalance-EUR as a real counterpart
+        self.assertIsNone(suggest_counterpart_account(self.bank, 'Mystery Merchant'))
+
+        # Once a categorized transaction exists, suggest that real account
+        t2 = Transaction.objects.create(post_date=date(2026, 1, 2), description='Mystery Merchant', currency='EUR')
+        Split.objects.create(transaction=t2, account=self.bank, value_num=Decimal('-15.00'))
+        Split.objects.create(transaction=t2, account=self.food, value_num=Decimal('15.00'))
+        self.assertEqual(suggest_counterpart_account(self.bank, 'Mystery Merchant'), self.food)
+
+    def test_create_two_split_transaction_atomic_and_cross_currency(self):
+        import uuid
+        from unittest import mock
+        from ledger.importers.common import create_two_split_transaction
+
+        Price.objects.create(
+            commodity_mnemonic='EUR', currency='USD',
+            date=date(2026, 1, 1), value_num=Decimal('1.100000'),
+        )
+        txn = create_two_split_transaction(
+            guid=uuid.uuid4(),
+            post_date=date(2026, 1, 5),
+            description='Cloud Hosting',
+            currency='EUR',
+            primary_account=self.bank,
+            primary_amount=Decimal('-50.00'),
+            counterpart_account=self.usd_exp,
+        )
+        usd_split = txn.splits.get(account=self.usd_exp)
+        self.assertEqual(usd_split.value_num, Decimal('50.00'))
+        self.assertEqual(usd_split.quantity_num, Decimal('55.00'))
+
+        # Failure on second split must roll back the Transaction too
+        real_create = Split.objects.create
+        calls = {'n': 0}
+
+        def fail_second(*args, **kwargs):
+            calls['n'] += 1
+            if calls['n'] == 2:
+                raise RuntimeError('split boom')
+            return real_create(*args, **kwargs)
+
+        before_count = Transaction.objects.count()
+        with mock.patch.object(Split.objects, 'create', side_effect=fail_second):
+            with self.assertRaises(RuntimeError):
+                create_two_split_transaction(
+                    guid=uuid.uuid4(),
+                    post_date=date(2026, 1, 6),
+                    description='Should rollback',
+                    currency='EUR',
+                    primary_account=self.bank,
+                    primary_amount=Decimal('-10.00'),
+                    counterpart_account=self.food,
+                )
+        self.assertEqual(Transaction.objects.count(), before_count)
+
+    def test_fineco_fix_amounts_stays_within_movimenti_section(self):
+        from types import SimpleNamespace
+        from ledger.fineco_import import _fix_amounts_with_positions
+
+        words = [
+            # Pre-section two-date line (must be ignored!)
+            {'text': '01.01.26', 'x0': 10, 'top': 10},
+            {'text': '31.03.26', 'x0': 50, 'top': 10},
+            {'text': '999,99', 'x0': 120, 'top': 10},
+            # Movimenti header
+            {'text': 'DATA', 'x0': 10, 'top': 40},
+            {'text': 'DATA', 'x0': 50, 'top': 40},
+            {'text': 'USCITE', 'x0': 120, 'top': 40},
+            {'text': 'ENTRATE', 'x0': 200, 'top': 40},
+            # Real Movimenti row (ENTRATE at x0=205)
+            {'text': '10.01.26', 'x0': 10, 'top': 60},
+            {'text': '10.01.26', 'x0': 50, 'top': 60},
+            {'text': '1.250,00', 'x0': 205, 'top': 60},
+            {'text': 'Bonifico', 'x0': 280, 'top': 60},
+            # End of Movimenti
+            {'text': 'Saldo', 'x0': 10, 'top': 90},
+            {'text': 'finale', 'x0': 50, 'top': 90},
+            {'text': 'in', 'x0': 90, 'top': 90},
+            {'text': 'euro', 'x0': 110, 'top': 90},
+            # Card section line after Saldo finale (must be ignored!)
+            {'text': '12.01.26', 'x0': 10, 'top': 120},
+            {'text': '13.01.26', 'x0': 50, 'top': 120},
+            {'text': '42,00', 'x0': 120, 'top': 120},
+        ]
+        fake_pdf = SimpleNamespace(pages=[SimpleNamespace(extract_words=lambda: words)])
+        rows = [{'data_operazione': '10.01.26', 'data_valuta': '10.01.26', 'uscite': '1.250,00', 'entrate': '', 'descrizione': 'Bonifico'}]
+        _fix_amounts_with_positions(fake_pdf, rows)
+        self.assertEqual(rows[0]['entrate'], '1.250,00')
+        self.assertEqual(rows[0]['uscite'], '')
+
+    def test_fineco_checking_nets_dual_amounts_and_counts_imbalance_as_uncategorized(self):
+        from ledger.fineco_import import _import_checking_rows
+
+        rows = [
+            {'data_operazione': '10.01.26', 'data_valuta': '10.01.26', 'uscite': '25,00', 'entrate': '100,00', 'descrizione': 'Netted Row'},
+            {'data_operazione': '15.01.26', 'data_valuta': '15.01.26', 'uscite': '10,00', 'entrate': '', 'descrizione': 'Netted Row'},
+        ]
+        stats = {'transactions_created': 0, 'transactions_skipped': 0, 'categorized': 0, 'uncategorized': 0}
+        _import_checking_rows(rows, self.bank, stats, lambda *a: None)
+
+        self.assertEqual(stats['transactions_created'], 2)
+        self.assertEqual(stats['categorized'], 0)
+        self.assertEqual(stats['uncategorized'], 2)
+        first_txn = Transaction.objects.get(post_date=date(2026, 1, 10))
+        self.assertEqual(first_txn.splits.get(account=self.bank).value_num, Decimal('75.00'))
+
+    def test_amex_import_flips_payment_sign_and_is_idempotent(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from ledger import amex_import
+
+        class _FakePdf:
+            def __init__(self, pages):
+                self.pages = pages
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        page_text = "\n".join([
+            "Carta xxxx-xxxxxx-12345",
+            "Data Contabilizzata in Descrizione dell'operazione Importo",
+            "operazione data",
+            "05.01.26 06.01.26 RISTORANTE ROMA 50,00",
+            "10.01.26 10.01.26 ADDEBITO IN C/C SALVO BUON FINE 50,00",
+            "Totale nuove spese 50,00",
+            "Cashback",
+        ])
+        fake_pdf = _FakePdf([SimpleNamespace(extract_text=lambda: page_text)])
+        with mock.patch('ledger.amex_import.pdfplumber.open', return_value=fake_pdf):
+            stats1 = amex_import.import_file('dummy.pdf', self.card)
+            stats2 = amex_import.import_file('dummy.pdf', self.card)
+
+        self.assertEqual(stats1['transactions_created'], 2)
+        self.assertEqual(stats1['total_warnings'], [])
+        self.assertEqual(stats2['transactions_created'], 0)
+        self.assertEqual(stats2['transactions_skipped'], 2)
+        self.assertEqual(self.card.balance(), Decimal('0'))
+
+    def test_cedolino_skips_keyword_without_column_amount_and_balances(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from ledger import cedolino_import
+
+        words = [
+            # Table header anchors
+            {'text': 'BASE', 'x0': 100, 'x1': 150, 'top': 20},
+            {'text': 'TRATTENUTE', 'x0': 200, 'x1': 300, 'top': 20},
+            {'text': 'COMPETENZE', 'x0': 350, 'x1': 450, 'top': 20},
+            # Earlier note line mentioning IRPEF with NO amount in TRATTENUTE (must NOT stop scan!)
+            {'text': 'Scaglione', 'x0': 10, 'x1': 60, 'top': 40},
+            {'text': 'IRPEF', 'x0': 65, 'x1': 100, 'top': 40},
+            {'text': '23%', 'x0': 105, 'x1': 130, 'top': 40},
+            # Actual COMPETENZE line
+            {'text': 'COMPETENZE', 'x0': 10, 'x1': 80, 'top': 60},
+            {'text': 'MENSILI', 'x0': 85, 'x1': 130, 'top': 60},
+            {'text': '2.000,00', 'x0': 400, 'x1': 450, 'top': 60},
+            # Actual IRPEF deduction line below the note
+            {'text': 'IRPEF', 'x0': 10, 'x1': 50, 'top': 80},
+            {'text': 'netta', 'x0': 55, 'x1': 85, 'top': 80},
+            {'text': '450,00', 'x0': 260, 'x1': 300, 'top': 80},
+            # Netto a pagare box
+            {'text': 'NETTO', 'x0': 360, 'x1': 400, 'top': 120},
+            {'text': 'PAGARE', 'x0': 405, 'x1': 450, 'top': 120},
+            {'text': '1.550,00', 'x0': 400, 'x1': 450, 'top': 140},
+        ]
+        class _FakePdf:
+            def __init__(self, pages):
+                self.pages = pages
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        fake_pdf = _FakePdf([SimpleNamespace(extract_words=lambda: words)])
+        with mock.patch('ledger.cedolino_import.pdfplumber.open', return_value=fake_pdf):
+            stats = cedolino_import.import_file('dummy.pdf', self.hub, date(2026, 1, 27))
+
+        self.assertEqual(stats['transactions_created'], 3)
+        self.assertEqual(stats['clearing_residual'], '0.00')
+        self.assertEqual(self.hub.balance(), Decimal('0.00'))
+        self.assertNotIn('IRPEF', stats['missing_lines'])
