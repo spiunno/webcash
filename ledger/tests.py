@@ -1341,6 +1341,195 @@ class PdfImporterTests(TestCase):
         self.assertEqual(stats['clearing_residual'], '0.00')
         self.assertEqual(self.hub.balance(), Decimal('0.00'))
         self.assertNotIn('IRPEF', stats['missing_lines'])
+
+
+class GnuCashImporterTests(TestCase):
+    def _write_xml(self, tmpdir, body):
+        from pathlib import Path
+        xml = (
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<gnc-v2 '
+            'xmlns:gnc="http://www.gnucash.org/XML/gnc" '
+            'xmlns:act="http://www.gnucash.org/XML/act" '
+            'xmlns:trn="http://www.gnucash.org/XML/trn" '
+            'xmlns:split="http://www.gnucash.org/XML/split" '
+            'xmlns:ts="http://www.gnucash.org/XML/ts" '
+            'xmlns:cmdty="http://www.gnucash.org/XML/cmdty" '
+            'xmlns:slot="http://www.gnucash.org/XML/slot">\n'
+            '<gnc:book version="2.0.0">\n'
+            f'{body}\n'
+            '</gnc:book>\n'
+            '</gnc-v2>\n'
+        )
+        p = Path(tmpdir) / 'sample.gnucash'
+        p.write_text(xml, encoding='utf-8')
+        return str(p)
+
+    def test_out_of_order_accounts_link_parents_and_reimport_is_idempotent(self):
+        import tempfile
+        import uuid
+        from ledger.gnucash_import import import_file
+
+        parent_guid = str(uuid.uuid4())
+        child_guid = str(uuid.uuid4())
+        exp_guid = str(uuid.uuid4())
+        trn_guid = str(uuid.uuid4())
+        sp1_guid = str(uuid.uuid4())
+        sp2_guid = str(uuid.uuid4())
+
+        # Deliberately put child account BEFORE its parent account in XML
+        body = f"""
+        <gnc:account version="2.0.0">
+          <act:name>Checking</act:name>
+          <act:id type="guid">{child_guid}</act:id>
+          <act:type>BANK</act:type>
+          <act:commodity><cmdty:space>CURRENCY</cmdty:space><cmdty:id>EUR</cmdty:id></act:commodity>
+          <act:parent type="guid">{parent_guid}</act:parent>
+        </gnc:account>
+        <gnc:account version="2.0.0">
+          <act:name>Assets</act:name>
+          <act:id type="guid">{parent_guid}</act:id>
+          <act:type>ASSET</act:type>
+          <act:commodity><cmdty:space>CURRENCY</cmdty:space><cmdty:id>EUR</cmdty:id></act:commodity>
+        </gnc:account>
+        <gnc:account version="2.0.0">
+          <act:name>Food</act:name>
+          <act:id type="guid">{exp_guid}</act:id>
+          <act:type>EXPENSE</act:type>
+          <act:commodity><cmdty:space>CURRENCY</cmdty:space><cmdty:id>EUR</cmdty:id></act:commodity>
+        </gnc:account>
+        <gnc:transaction version="2.0.0">
+          <trn:id type="guid">{trn_guid}</trn:id>
+          <trn:currency><cmdty:space>CURRENCY</cmdty:space><cmdty:id>EUR</cmdty:id></trn:currency>
+          <trn:date-posted><ts:date>2026-01-20 00:00:00 +0000</ts:date></trn:date-posted>
+          <trn:description>Supermarket</trn:description>
+          <trn:splits>
+            <trn:split>
+              <split:id type="guid">{sp1_guid}</split:id>
+              <split:reconciled-state>y</split:reconciled-state>
+              <split:reconcile-date><ts:date>2026-02-01 00:00:00 +0000</ts:date></split:reconcile-date>
+              <split:value>-4500/100</split:value>
+              <split:quantity>-4500/100</split:quantity>
+              <split:account type="guid">{child_guid}</split:account>
+            </trn:split>
+            <trn:split>
+              <split:id type="guid">{sp2_guid}</split:id>
+              <split:reconciled-state>c</split:reconciled-state>
+              <split:value>4500/100</split:value>
+              <split:quantity>4500/100</split:quantity>
+              <split:account type="guid">{exp_guid}</split:account>
+            </trn:split>
+          </trn:splits>
+        </gnc:transaction>
+        """
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            xml_path = self._write_xml(tmpdir, body)
+            stats1 = import_file(xml_path)
+
+            self.assertEqual(stats1['accounts_created'], 3)
+            self.assertEqual(stats1['transactions_created'], 1)
+            checking = Account.objects.get(guid=uuid.UUID(child_guid))
+            assets = Account.objects.get(guid=uuid.UUID(parent_guid))
+            self.assertEqual(checking.parent, assets)
+
+            sp1 = Split.objects.get(guid=uuid.UUID(sp1_guid))
+            sp2 = Split.objects.get(guid=uuid.UUID(sp2_guid))
+            self.assertTrue(sp1.reconciled)
+            self.assertTrue(sp1.confirmed)
+            self.assertEqual(sp1.reconcile_date, date(2026, 2, 1))
+            self.assertFalse(sp2.reconciled)
+            self.assertTrue(sp2.confirmed)
+
+            # Manual edit must survive re-import (existing GUIDs are skipped, not wiped)
+            txn = Transaction.objects.get(guid=uuid.UUID(trn_guid))
+            txn.description = 'Manually edited'
+            txn.save()
+            sp2.memo = 'Keep me'
+            sp2.save()
+
+            stats2 = import_file(xml_path)
+            self.assertEqual(stats2['accounts_skipped'], 3)
+            self.assertEqual(stats2['transactions_skipped'], 1)
+            self.assertEqual(stats2['transactions_created'], 0)
+            txn.refresh_from_db()
+            sp2.refresh_from_db()
+            self.assertEqual(txn.description, 'Manually edited')
+            self.assertEqual(sp2.memo, 'Keep me')
+
+    def test_unknown_split_account_raises_without_unbalanced_transaction(self):
+        import tempfile
+        import uuid
+        from ledger.gnucash_import import import_file
+
+        acct_guid = str(uuid.uuid4())
+        missing_guid = str(uuid.uuid4())
+        trn_guid = str(uuid.uuid4())
+        body = f"""
+        <gnc:account version="2.0.0">
+          <act:name>Bank</act:name>
+          <act:id type="guid">{acct_guid}</act:id>
+          <act:type>BANK</act:type>
+          <act:commodity><cmdty:space>CURRENCY</cmdty:space><cmdty:id>EUR</cmdty:id></act:commodity>
+        </gnc:account>
+        <gnc:transaction version="2.0.0">
+          <trn:id type="guid">{trn_guid}</trn:id>
+          <trn:currency><cmdty:space>CURRENCY</cmdty:space><cmdty:id>EUR</cmdty:id></trn:currency>
+          <trn:date-posted><ts:date>2026-01-20 00:00:00 +0000</ts:date></trn:date-posted>
+          <trn:description>Broken</trn:description>
+          <trn:splits>
+            <trn:split>
+              <split:id type="guid">{uuid.uuid4()}</split:id>
+              <split:value>-100/100</split:value>
+              <split:quantity>-100/100</split:quantity>
+              <split:account type="guid">{acct_guid}</split:account>
+            </trn:split>
+            <trn:split>
+              <split:id type="guid">{uuid.uuid4()}</split:id>
+              <split:value>100/100</split:value>
+              <split:quantity>100/100</split:quantity>
+              <split:account type="guid">{missing_guid}</split:account>
+            </trn:split>
+          </trn:splits>
+        </gnc:transaction>
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            xml_path = self._write_xml(tmpdir, body)
+            with self.assertRaises(ValueError):
+                import_file(xml_path)
+        self.assertEqual(Transaction.objects.count(), 0)
+        self.assertEqual(Split.objects.count(), 0)
+
+    def test_parse_value_rejects_zero_denominator(self):
+        from ledger.gnucash_import import _parse_value
+
+        with self.assertRaises(ValueError):
+            _parse_value('100/0')
+        with self.assertRaises(ValueError):
+            _parse_value('NaN')
+
+    def test_throttled_progress_cb_batches_db_updates_and_flushes_end(self):
+        from ledger.views import _make_throttled_progress_cb
+
+        user = User.objects.create_user('impuser', password='testpassword123')
+        job = ImportJob.objects.create(user=user)
+        cb = _make_throttled_progress_cb(job.pk, min_interval=60.0, min_step=50)
+
+        with self.assertNumQueries(3):
+            for i in range(101):
+                cb('Importing transactions', i, 100)
+
+        job.refresh_from_db()
+        self.assertEqual(job.phase, 'Importing transactions')
+        self.assertEqual(job.progress, 100)
+        self.assertEqual(job.total, 100)
+
+    def test_sqlite_database_config_sets_busy_timeout(self):
+        from pathlib import Path
+        from webcash.settings import _parse_database_url
+
+        cfg = _parse_database_url('', Path('/tmp'))
+        self.assertEqual(cfg['OPTIONS']['timeout'], 20)
 class MultiCurrencyAggregationTests(TestCase):
     def setUp(self):
         self.user = User.objects.create_user('fxuser', password='testpassword123')

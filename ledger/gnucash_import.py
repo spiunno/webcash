@@ -7,8 +7,10 @@ numerator/denominator pairs, e.g. <split:value>-5000/100</split:value>.
 import gzip
 import re
 import uuid
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from datetime import date
+
+from django.db import transaction as db_transaction
 
 try:
     from defusedxml import ElementTree as ET
@@ -56,10 +58,22 @@ SECURITY_TYPES = {'STOCK', 'MUTUAL'}
 
 def _parse_value(fraction_str):
     """Convert GnuCash '1234/100' fraction string to Decimal."""
-    if '/' in fraction_str:
-        num, den = fraction_str.split('/', 1)
-        return Decimal(num) / Decimal(den)
-    return Decimal(fraction_str)
+    raw = (fraction_str or '').strip()
+    try:
+        if '/' in raw:
+            num_s, den_s = raw.split('/', 1)
+            num = Decimal(num_s.strip())
+            den = Decimal(den_s.strip())
+            if den == Decimal('0'):
+                raise ValueError(f'Invalid GnuCash fraction with zero denominator: {fraction_str!r}')
+            val = num / den
+        else:
+            val = Decimal(raw)
+    except InvalidOperation as exc:
+        raise ValueError(f'Invalid GnuCash numeric value: {fraction_str!r}') from exc
+    if not val.is_finite():
+        raise ValueError(f'Non-finite GnuCash numeric value: {fraction_str!r}')
+    return val
 
 
 def _parse_date(date_str):
@@ -123,8 +137,9 @@ def import_file(path, progress_cb=None):
     stats = {'accounts_created': 0, 'accounts_skipped': 0,
              'transactions_created': 0, 'transactions_skipped': 0}
 
-    # --- Pass 1: accounts (tree order, parents before children) ---
+    # --- Pass 1a: create or load accounts without depending on XML order ---
     guid_to_account = {}
+    pending_parents = []  # list of (Account, parent_guid_str)
     act_els = book.findall('gnc:account', NS)
     _cb('Importing accounts', 0, len(act_els))
 
@@ -153,7 +168,6 @@ def import_file(path, progress_cb=None):
 
         description = act_el.findtext('act:description', namespaces=NS) or ''
         parent_guid = act_el.findtext('act:parent', namespaces=NS)
-        parent_obj = guid_to_account.get(parent_guid)
 
         act_uuid = uuid.UUID(act_guid) if act_guid else uuid.uuid4()
 
@@ -163,24 +177,44 @@ def import_file(path, progress_cb=None):
             commodity_namespace=namespace,
             commodity_mnemonic=mnemonic,
             description=description,
-            parent=parent_obj,
+            parent=None,
             placeholder=placeholder,
         )
-        obj, created = Account.objects.update_or_create(guid=act_uuid, defaults=fields)
-        guid_to_account[act_guid] = obj
+        obj, created = Account.objects.get_or_create(guid=act_uuid, defaults=fields)
+        if act_guid:
+            guid_to_account[act_guid] = obj
+        if parent_guid and (created or obj.parent_id is None):
+            pending_parents.append((obj, parent_guid))
         if created:
             stats['accounts_created'] += 1
         else:
             stats['accounts_skipped'] += 1
         _cb('Importing accounts', i + 1, len(act_els))
 
-    # --- Pass 2: transactions ---
+    # --- Pass 1b: link parents once all accounts exist (order-independent) ---
+    for obj, parent_guid in pending_parents:
+        parent_obj = guid_to_account.get(parent_guid)
+        if parent_obj is None:
+            try:
+                parent_obj = Account.objects.filter(guid=uuid.UUID(parent_guid)).first()
+            except ValueError:
+                parent_obj = None
+        if parent_obj is not None and parent_obj.pk != obj.pk and obj.parent_id != parent_obj.pk:
+            obj.parent = parent_obj
+            obj.save(update_fields=['parent'])
+
+    # --- Pass 2: transactions (skip existing GUIDs; create new ones atomically) ---
     trn_els = book.findall('gnc:transaction', NS)
     _cb('Importing transactions', 0, len(trn_els))
 
     for i, trn_el in enumerate(trn_els):
         trn_guid = trn_el.findtext('trn:id', namespaces=NS)
         trn_uuid = uuid.UUID(trn_guid) if trn_guid else uuid.uuid4()
+
+        if Transaction.objects.filter(guid=trn_uuid).exists():
+            stats['transactions_skipped'] += 1
+            _cb('Importing transactions', i + 1, len(trn_els))
+            continue
 
         date_str = trn_el.findtext('trn:date-posted/ts:date', namespaces=NS) or ''
         try:
@@ -194,49 +228,66 @@ def import_file(path, progress_cb=None):
         if currency_el is not None:
             trn_currency = currency_el.findtext('cmdty:id', namespaces=NS) or 'EUR'
 
-        trn_obj, trn_created = Transaction.objects.update_or_create(
-            guid=trn_uuid,
-            defaults=dict(post_date=post_date, description=description, currency=trn_currency),
-        )
-        if not trn_created:
-            # Re-import: wipe old splits so they'll be recreated from the file
-            trn_obj.splits.all().delete()
-            stats['transactions_skipped'] += 1
-        else:
-            stats['transactions_created'] += 1
-        _cb('Importing transactions', i + 1, len(trn_els))
-
+        # Parse and validate all splits before writing so unknown accounts never create unbalanced txns
+        parsed_splits = []
         for split_el in trn_el.findall('trn:splits/trn:split', NS):
             split_guid = split_el.findtext('split:id', namespaces=NS)
             split_uuid = uuid.UUID(split_guid) if split_guid else uuid.uuid4()
             split_account_guid = split_el.findtext('split:account', namespaces=NS)
             split_account = guid_to_account.get(split_account_guid)
+            if split_account is None and split_account_guid:
+                try:
+                    split_account = Account.objects.filter(guid=uuid.UUID(split_account_guid)).first()
+                except ValueError:
+                    split_account = None
             if split_account is None:
-                continue
+                raise ValueError(
+                    f'Transaction {trn_guid or trn_uuid} references unknown account GUID {split_account_guid!r}.'
+                )
 
-            # value = amount in transaction's base currency (sums to 0)
             value_str = split_el.findtext('split:value', namespaces=NS) or '0/1'
             value = _parse_value(value_str)
 
-            # quantity = amount in the account's own commodity (may differ for cross-currency/securities)
             qty_str = split_el.findtext('split:quantity', namespaces=NS) or '0/1'
             quantity = _parse_value(qty_str)
-            # Only store quantity_num when it differs from value (avoids storing redundant data)
             quantity_num = quantity if quantity != value else None
 
             memo = split_el.findtext('split:memo', namespaces=NS) or ''
-            reconcile_state = split_el.findtext('split:reconciled-state', namespaces=NS) or 'n'
+            reconcile_state = (split_el.findtext('split:reconciled-state', namespaces=NS) or 'n').strip().lower()
+            is_reconciled = (reconcile_state == 'y')
+            is_confirmed = (reconcile_state in ('c', 'y'))
 
-            Split.objects.update_or_create(
+            reconcile_date = None
+            if is_reconciled:
+                rec_date_str = split_el.findtext('split:reconcile-date/ts:date', namespaces=NS) or ''
+                if rec_date_str:
+                    try:
+                        reconcile_date = _parse_date(rec_date_str)
+                    except ValueError:
+                        reconcile_date = None
+
+            parsed_splits.append(dict(
                 guid=split_uuid,
-                defaults=dict(
-                    transaction=trn_obj,
-                    account=split_account,
-                    value_num=value,
-                    quantity_num=quantity_num,
-                    memo=memo,
-                    reconciled=(reconcile_state == 'y'),
-                ),
+                account=split_account,
+                value_num=value,
+                quantity_num=quantity_num,
+                memo=memo,
+                reconciled=is_reconciled,
+                reconcile_date=reconcile_date,
+                confirmed=is_confirmed,
+            ))
+
+        with db_transaction.atomic():
+            trn_obj = Transaction.objects.create(
+                guid=trn_uuid,
+                post_date=post_date,
+                description=description,
+                currency=trn_currency,
             )
+            for sp_fields in parsed_splits:
+                Split.objects.create(transaction=trn_obj, **sp_fields)
+
+        stats['transactions_created'] += 1
+        _cb('Importing transactions', i + 1, len(trn_els))
 
     return stats

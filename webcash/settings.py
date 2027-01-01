@@ -87,6 +87,9 @@ def _parse_database_url(db_url: str, base_dir: Path = BASE_DIR) -> dict:
     return {
         'ENGINE': 'django.db.backends.sqlite3',
         'NAME': base_dir / 'db.sqlite3',
+        'OPTIONS': {
+            'timeout': 20,
+        },
     }
 
 
