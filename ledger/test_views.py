@@ -830,8 +830,8 @@ class RefactoringAndPerformanceTests(TestCase):
             txn = Transaction.objects.create(post_date=date(2025, 1, 1) + timedelta(days=i), description='')
             Split.objects.create(transaction=txn, account=self.eur_bank, value_num=Decimal('10.00'))
 
-        # Auth (session + user) + prefs + transactions + prefetched splits + flagged splits = ~6 queries
-        with self.assertNumQueries(6):
+        # Auth (session + user) + maintenance check + transactions + prefetched splits + flagged splits + prefs = 7 queries
+        with self.assertNumQueries(7):
             resp = self.client.get(reverse('integrity_report'))
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.context['total_txns'], 15)
@@ -851,8 +851,8 @@ class RefactoringAndPerformanceTests(TestCase):
             Split.objects.create(transaction=txn, account=self.usd_bank, value_num=Decimal('-100.00'))
             Split.objects.create(transaction=txn, account=self.expense, value_num=Decimal('100.00'))
 
-        # 12 monthly intervals must stay constant-query (session + user + accounts + splits + prices = 5)
-        with self.assertNumQueries(5):
+        # 12 monthly intervals must stay constant-query (session + user + maintenance + accounts + splits + prices = 6)
+        with self.assertNumQueries(6):
             nw = self.client.get(reverse('networth_report_data'), {
                 'start': '2025-01-01',
                 'end': '2025-12-31',
@@ -864,8 +864,8 @@ class RefactoringAndPerformanceTests(TestCase):
         self.assertEqual(len(nw.json()['dates']), 12)
         self.assertEqual(nw.json()['missing_prices'], [])
 
-        # Flow report: session + user + selected accounts + all accounts + splits (with subquery) + prices = 6
-        with self.assertNumQueries(6):
+        # Flow report: session + user + maintenance + selected accounts + all accounts + splits (with subquery) + prices = 7
+        with self.assertNumQueries(7):
             fl = self.client.get(reverse('expense_report_data'), {
                 'start': '2025-01-01',
                 'end': '2025-12-31',

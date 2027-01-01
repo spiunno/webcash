@@ -1,0 +1,20 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Maintenance — WebCash</title>
+  <link rel="stylesheet" href="{% static 'ledger/app.css' %}?v=4">
+</head>
+<body style="display:flex;align-items:center;justify-content:center;min-height:100vh;padding:24px;">
+  <div class="card" style="max-width:460px;text-align:center;padding:32px;">
+    <div style="font-size:2rem;margin-bottom:8px;">🛠️</div>
+    <h1 style="font-size:1.3rem;margin-bottom:10px;">WebCash is under maintenance</h1>
+    <p style="color:#7f8fa4;font-size:.92rem;line-height:1.6;margin-bottom:18px;">
+      The application is temporarily unavailable while an administrator performs maintenance. Please check back shortly.
+    </p>
+    <a href="{% url 'login' %}" class="btn btn-secondary">Administrator Sign In</a>
+  </div>
+</body>
+</html>

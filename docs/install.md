@@ -36,31 +36,36 @@ This installs:
 - **Django** 5.2.x — the web framework
 - **psycopg2-binary** — the PostgreSQL driver (harmless if you stay on SQLite)
 - **pdfplumber** — used by the Fineco / Amex / payslip PDF importers
+- **python-dotenv** — automatically loads `.env` from the project root before settings are read
+- **defusedxml** — hardened XML parser for GnuCash imports
 - plus their supporting packages (`asgiref`, `sqlparse`, `typing_extensions`)
-
-Optional: `python-dotenv` lets the app read settings from a `.env` file (see
-step 4). It is not in `requirements.txt`; install it with `pip install
-python-dotenv` if you want to use a `.env` file. Without it, WebCash falls back
-to environment variables and built-in defaults.
 
 ## 4. Configure settings (optional for local use)
 
-Settings are read from environment variables, optionally loaded from a `.env`
-file in the project root:
+Settings are read from environment variables, automatically loaded from a `.env`
+file in the project root before any setting (including `DATABASE_URL`) is parsed:
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `SECRET_KEY` | built-in insecure key | Django secret key — **set a real one for any non-local use** |
+| `SECRET_KEY` | built-in dev key | Django secret key — **required when `DEBUG=False`** (refuses to start with missing/insecure key) |
 | `DEBUG` | `True` | set to `False` in production |
 | `ALLOWED_HOSTS` | `localhost,127.0.0.1` | comma-separated hostnames |
-| `DATABASE_URL` | *(unset → SQLite)* | `postgres://…` to use PostgreSQL |
+| `DATABASE_URL` | *(unset → SQLite)* | `postgres://…` or `postgresql://…` (supports query options like `?sslmode=require`) |
+| `CSRF_TRUSTED_ORIGINS` | *(unset)* | comma-separated HTTPS origins (e.g. `https://webcash.example.com`) |
+| `USE_X_FORWARDED_PROTO` | `False` | set `True` behind an HTTPS reverse proxy (nginx/Caddy) |
+| `SECURE_SSL_REDIRECT` | `True` (when `DEBUG=False`) | redirect HTTP → HTTPS in production |
+| `SESSION_COOKIE_SECURE` | `True` (when `DEBUG=False`) | require HTTPS for session cookies |
+| `CSRF_COOKIE_SECURE` | `True` (when `DEBUG=False`) | require HTTPS for CSRF cookies |
+| `SECURE_HSTS_SECONDS` | `31536000` (when `DEBUG=False`) | HSTS max-age in seconds |
 
-Example `.env`:
+Example production `.env`:
 
 ```
 SECRET_KEY=replace-with-a-long-random-string
 DEBUG=False
 ALLOWED_HOSTS=webcash.example.com
+CSRF_TRUSTED_ORIGINS=https://webcash.example.com
+USE_X_FORWARDED_PROTO=True
 ```
 
 For local development you can skip this entirely — the defaults work out of the box.
@@ -69,7 +74,7 @@ For local development you can skip this entirely — the defaults work out of th
 
 ### Option A — SQLite (default, zero config)
 
-Nothing to do. Skip to step 6.
+Nothing to do. SQLite runs with WAL journal mode and a 20-second busy timeout automatically. Skip to step 6.
 
 ### Option B — PostgreSQL
 
@@ -91,7 +96,7 @@ If your PostgreSQL uses peer/trust auth (no password needed), omit the password:
 export DATABASE_URL=postgres://your_user@localhost:5432/webcash
 ```
 
-Add this `export` to your shell profile (`.zshrc`, `.bashrc`, etc.) or to your `.env` file, so you don't have to repeat it every session. Any `DATABASE_URL` that starts with `postgres` switches WebCash to PostgreSQL; anything else falls back to SQLite.
+Add this `export` to your shell profile (`.zshrc`, `.bashrc`, etc.) or to your `.env` file, so you don't have to repeat it every session. Any `DATABASE_URL` that starts with `postgres://` or `postgresql://` switches WebCash to PostgreSQL; anything else falls back to SQLite.
 
 ## 6. Apply database migrations
 
@@ -103,7 +108,7 @@ With SQLite this creates `db.sqlite3` in the project root. With PostgreSQL it po
 
 ## 7. Create user accounts
 
-WebCash ships without any users. Create the two household accounts:
+WebCash ships without any users. Create the household accounts:
 
 ```bash
 python manage.py createsuperuser --username husband
@@ -120,7 +125,7 @@ User.objects.create_user('wife',    password='choose-a-strong-password')
 "
 ```
 
-Both users share the same ledger. There is no data separation between them.
+All household users share the same ledger. There is no data separation between them.
 
 ## 8. (Optional) Load data
 
@@ -156,7 +161,7 @@ webcash/
 ├── manage.py
 ├── requirements.txt
 ├── webcash/            ← project settings / root URLs / WSGI
-├── ledger/             ← app: models, views, importers, static, commands
+├── ledger/             ← app: models, views/, services/, importers/, static/, commands
 ├── templates/          ← HTML templates
 ├── staticfiles/        ← collectstatic output (git-ignored)
 └── docs/               ← this documentation

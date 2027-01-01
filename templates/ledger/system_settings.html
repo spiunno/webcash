@@ -12,23 +12,10 @@
   <form method="post">
     {% csrf_token %}
 
-    <!-- ── Exchange Rates ───────────────────────────────────── -->
+    <!-- ── Currency & Exchange Rates ────────────────────────── -->
     <div class="pref-section">
-      <div class="pref-section-title">Exchange Rate Provider</div>
+      <div class="pref-section-title">Currency &amp; Exchange Rates</div>
       <div class="pref-grid">
-        <div class="form-group" style="grid-column:1/-1;">
-          <label for="exchange_rate_provider">Provider</label>
-          <select id="exchange_rate_provider" name="exchange_rate_provider">
-            <option value="frankfurter" {% if sys.exchange_rate_provider == 'frankfurter' %}selected{% endif %}>Frankfurter (free, no key needed)</option>
-            <option value="exchangeratesapi" {% if sys.exchange_rate_provider == 'exchangeratesapi' %}selected{% endif %}>ExchangeRatesAPI.io (key required)</option>
-            <option value="openexchangerates" {% if sys.exchange_rate_provider == 'openexchangerates' %}selected{% endif %}>Open Exchange Rates (key required)</option>
-          </select>
-        </div>
-        <div class="form-group" style="grid-column:1/-1;">
-          <label for="exchange_rate_api_key">API key</label>
-          <input type="text" id="exchange_rate_api_key" name="exchange_rate_api_key"
-                 value="{{ sys.exchange_rate_api_key }}" placeholder="Leave blank for Frankfurter (free)">
-        </div>
         <div class="form-group">
           <label for="base_currency">Base currency</label>
           <select id="base_currency" name="base_currency">
@@ -37,24 +24,22 @@
             {% endfor %}
           </select>
         </div>
+        <div class="form-group" style="grid-column:1/-1;">
+          <p class="text-muted" style="font-size:.85rem;margin:0;">
+            Exchange rates are downloaded automatically from the free <strong>Frankfurter (ECB)</strong> API — no API key required.
+          </p>
+        </div>
       </div>
     </div>
 
-    <!-- ── Access & Behaviour ──────────────────────────────── -->
+    <!-- ── Access & Maintenance ────────────────────────────── -->
     <div class="pref-section">
-      <div class="pref-section-title">Access &amp; Behaviour</div>
+      <div class="pref-section-title">Access &amp; Maintenance</div>
       <div class="form-group">
-        <label style="display:flex;align-items:center;gap:10px;font-weight:400;cursor:pointer;">
-          <input type="checkbox" name="registration_open" value="1"
-                 {% if sys.registration_open %}checked{% endif %}>
-          Allow new users to self-register
-        </label>
-      </div>
-      <div class="form-group" style="margin-top:12px;">
         <label style="display:flex;align-items:center;gap:10px;font-weight:400;cursor:pointer;">
           <input type="checkbox" name="maintenance_mode" value="1"
                  {% if sys.maintenance_mode %}checked{% endif %}>
-          Maintenance mode (disables non-admin access)
+          Maintenance mode (shows a 503 maintenance page to non-staff users)
         </label>
       </div>
     </div>

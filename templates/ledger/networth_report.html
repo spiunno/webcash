@@ -407,7 +407,13 @@ function exportCSV() {
   lastData.dates.forEach((d, i) => {
     rows.push([d, lastData.assets[i], lastData.liabilities[i], lastData.net_worth[i]]);
   });
-  const csv = rows.map(r => r.map(v => `"${v}"`).join(',')).join('\r\n');
+  function csvCell(v) {
+    if (typeof v === 'number') return String(v);
+    let s = String(v ?? '');
+    if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+    return '"' + s.replace(/"/g, '""') + '"';
+  }
+  const csv = rows.map(r => r.map(csvCell).join(',')).join('\r\n');
   const blob = new Blob([csv], {type: 'text/csv;charset=utf-8;'});
   const url  = URL.createObjectURL(blob);
   const a    = document.createElement('a');
@@ -492,6 +498,10 @@ function exportPDF() {
 </html>`;
 
   const win = window.open('', '_blank', 'width=820,height=680');
+  if (!win) {
+    alert('Popup blocked — please allow popups for this site to export PDF.');
+    return;
+  }
   win.document.write(html);
   win.document.close();
   win.focus();

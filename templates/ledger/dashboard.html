@@ -115,17 +115,36 @@ function fmtAmt(v, cur) {
   } catch { return Number(v).toFixed(0) + ' ' + cur; }
 }
 
-function unpin(id) {
-  const configs = JSON.parse(localStorage.getItem(CFG_KEY) || '[]');
+const WIDGET_STORES = [
+  { key: 'webcash_nw_configs_v1',      kind: 'networth', label: 'Net Worth', dataUrl: '{% url "networth_report_data" %}', rptUrl: '{% url "networth_report" %}' },
+  { key: 'webcash_income_configs_v1',  kind: 'income',   label: 'Income',    dataUrl: '{% url "income_report_data" %}',   rptUrl: '{% url "income_report" %}' },
+  { key: 'webcash_expense_configs_v1', kind: 'expense',  label: 'Expense',   dataUrl: '{% url "expense_report_data" %}',  rptUrl: '{% url "expense_report" %}' },
+];
+
+const FLOW_PALETTE_BG = [
+  'rgba(74,146,56,0.78)', 'rgba(52,152,219,0.78)', 'rgba(231,76,60,0.78)',
+  'rgba(243,156,18,0.78)', 'rgba(155,89,182,0.78)', 'rgba(26,188,156,0.78)',
+  'rgba(230,126,34,0.78)', 'rgba(46,204,113,0.78)',
+];
+const FLOW_PALETTE_BD = FLOW_PALETTE_BG.map(c => c.replace('0.78', '1'));
+
+function readWidgetStore(key) {
+  try { return JSON.parse(localStorage.getItem(key) || '[]'); }
+  catch { return []; }
+}
+
+function unpin(storeKey, id) {
+  const configs = readWidgetStore(storeKey);
   const idx = configs.findIndex(c => c.id === id);
-  if (idx !== -1) { configs[idx].pinned = false; localStorage.setItem(CFG_KEY, JSON.stringify(configs)); }
+  if (idx !== -1) { configs[idx].pinned = false; localStorage.setItem(storeKey, JSON.stringify(configs)); }
   renderWidgets();
 }
 
 const widgetCharts = {};
 
 async function loadWidget(cfg, container) {
-  const p = cfg.params;
+  const store = cfg._store;
+  const p = cfg.params || {};
   const start = resolveDate(p.startPreset, p.startDate);
   const end   = resolveDate(p.endPreset,   p.endDate);
   const ids   = (p.accountIds || []).join(',');
@@ -135,7 +154,7 @@ async function loadWidget(cfg, container) {
     return;
   }
 
-  const url = `${DATA_URL}?start=${start}&end=${end}&step=${p.step||'month'}&currency=${p.currency||'EUR'}&accounts=${ids}`;
+  const url = `${store.dataUrl}?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}&step=${encodeURIComponent(p.step||'month')}&currency=${encodeURIComponent(p.currency||'EUR')}&accounts=${encodeURIComponent(ids)}`;
   try {
     const resp = await fetch(url);
     const data = await resp.json();
@@ -146,35 +165,79 @@ async function loadWidget(cfg, container) {
     wrap.innerHTML = '';
     wrap.appendChild(canvas);
 
-    if (widgetCharts[cfg.id]) widgetCharts[cfg.id].destroy();
+    const chartKey = `${store.key}:${cfg.id}`;
+    if (widgetCharts[chartKey]) widgetCharts[chartKey].destroy();
     const cur = p.currency || 'EUR';
-    widgetCharts[cfg.id] = new Chart(canvas.getContext('2d'), {
-      type: 'bar',
-      data: {
-        labels: data.dates,
-        datasets: [{
-          label: 'Net Worth',
-          data: data.net_worth,
-          backgroundColor: data.net_worth.map(v => v >= 0 ? 'rgba(74,146,56,0.8)' : 'rgba(192,57,43,0.8)'),
-          borderColor:     data.net_worth.map(v => v >= 0 ? 'rgba(74,146,56,1)'   : 'rgba(192,57,43,1)'),
-          borderWidth: 1,
-        }],
-      },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        plugins: {
-          legend: { display: false },
-          tooltip: { callbacks: { label: c => fmtAmt(c.raw, cur) } },
-        },
-        scales: {
-          x: { ticks: { maxRotation: 0, autoSkip: true, maxTicksLimit: 6, font: {size: 10} } },
-          y: { ticks: { callback: v => fmtAmt(v, cur), font: {size: 10} } },
-        },
-      },
-    });
 
-    container.querySelector('.widget-subtitle').textContent = `${start} → ${end}`;
+    if (store.kind === 'networth') {
+      widgetCharts[chartKey] = new Chart(canvas.getContext('2d'), {
+        type: 'bar',
+        data: {
+          labels: data.dates,
+          datasets: [{
+            label: 'Net Worth',
+            data: data.net_worth,
+            backgroundColor: data.net_worth.map(v => v >= 0 ? 'rgba(74,146,56,0.8)' : 'rgba(192,57,43,0.8)'),
+            borderColor:     data.net_worth.map(v => v >= 0 ? 'rgba(74,146,56,1)'   : 'rgba(192,57,43,1)'),
+            borderWidth: 1,
+          }],
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: {
+            legend: { display: false },
+            tooltip: { callbacks: { label: c => fmtAmt(c.raw, cur) } },
+          },
+          scales: {
+            x: { ticks: { maxRotation: 0, autoSkip: true, maxTicksLimit: 6, font: {size: 10} } },
+            y: { ticks: { callback: v => fmtAmt(v, cur), font: {size: 10} } },
+          },
+        },
+      });
+    } else {
+      const topN = Math.max(1, parseInt(p.topN, 10) || 6);
+      const nameStyle = p.nameStyle || 'short';
+      const sorted = [...(data.categories || [])].sort((a, b) => b.total - a.total);
+      const top = sorted.slice(0, topN);
+      const rest = sorted.slice(topN);
+      const datasets = top.map((c, i) => ({
+        label: nameStyle === 'full' ? c.full_name : c.name,
+        data: c.data,
+        backgroundColor: FLOW_PALETTE_BG[i % FLOW_PALETTE_BG.length],
+        borderColor: FLOW_PALETTE_BD[i % FLOW_PALETTE_BD.length],
+        borderWidth: 1,
+        stack: 'a',
+      }));
+      if (rest.length) {
+        datasets.push({
+          label: 'Other',
+          data: (data.dates || []).map((_, di) => rest.reduce((s, c) => s + (c.data[di] || 0), 0)),
+          backgroundColor: 'rgba(180,180,180,0.72)',
+          borderColor: 'rgba(140,140,140,1)',
+          borderWidth: 1,
+          stack: 'a',
+        });
+      }
+      widgetCharts[chartKey] = new Chart(canvas.getContext('2d'), {
+        type: 'bar',
+        data: { labels: data.dates, datasets },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: {
+            legend: { display: false },
+            tooltip: { callbacks: { label: c => `${c.dataset.label}: ${fmtAmt(c.raw, cur)}` } },
+          },
+          scales: {
+            x: { stacked: true, ticks: { maxRotation: 0, autoSkip: true, maxTicksLimit: 6, font: {size: 10} } },
+            y: { stacked: true, ticks: { callback: v => fmtAmt(v, cur), font: {size: 10} } },
+          },
+        },
+      });
+    }
+
+    container.querySelector('.widget-subtitle').textContent = `${store.label} · ${start} → ${end}`;
 
   } catch(e) {
     const wrap = container.querySelector('.widget-chart-wrap');
@@ -187,16 +250,20 @@ async function loadWidget(cfg, container) {
 }
 
 function renderWidgets() {
-  const configs = JSON.parse(localStorage.getItem(CFG_KEY) || '[]');
-  const pinned  = configs.filter(c => c.pinned);
-  const root    = document.getElementById('dashboard-widgets');
+  const pinned = [];
+  WIDGET_STORES.forEach(store => {
+    readWidgetStore(store.key)
+      .filter(c => c.pinned)
+      .forEach(c => pinned.push({ ...c, _store: store }));
+  });
+  const root = document.getElementById('dashboard-widgets');
 
   if (!pinned.length) { root.textContent = ''; return; }
 
   root.innerHTML = `
     <div class="widget-section-header">
       <span class="card-title" style="margin:0">Report Widgets</span>
-      <a href="${RPT_URL}" class="btn-link" style="font-size:.85rem">+ Add widget</a>
+      <a href="{% url 'saved_reports' %}" class="btn-link" style="font-size:.85rem">Manage saved reports</a>
     </div>
     <div class="widget-grid">
       ${pinned.map((cfg, idx) => `
@@ -204,11 +271,11 @@ function renderWidgets() {
           <div class="widget-header">
             <div>
               <div class="widget-title">${escHtml(cfg.name)}</div>
-              <div class="widget-subtitle">${escHtml((cfg.params && cfg.params.currency) || 'EUR')}</div>
+              <div class="widget-subtitle">${escHtml(cfg._store.label)} · ${escHtml((cfg.params && cfg.params.currency) || 'EUR')}</div>
             </div>
             <div class="widget-actions">
-              <a href="${RPT_URL}?load=${encodeURIComponent(cfg.id)}&run=1" class="btn-sm" title="Open full report">↗</a>
-              <button class="btn-sm btn-sm-del" data-unpin-id="${escHtml(cfg.id)}" title="Remove from dashboard">✕</button>
+              <a href="${cfg._store.rptUrl}?load=${encodeURIComponent(cfg.id)}&run=1" class="btn-sm" title="Open full report">↗</a>
+              <button class="btn-sm btn-sm-del" data-unpin-key="${escHtml(cfg._store.key)}" data-unpin-id="${escHtml(cfg.id)}" title="Remove from dashboard">✕</button>
             </div>
           </div>
           <div class="widget-chart-wrap"><div class="widget-loading">Loading…</div></div>
@@ -224,7 +291,7 @@ function renderWidgets() {
 
 document.getElementById('dashboard-widgets').addEventListener('click', e => {
   const btn = e.target.closest('button[data-unpin-id]');
-  if (btn) unpin(btn.dataset.unpinId);
+  if (btn) unpin(btn.dataset.unpinKey, btn.dataset.unpinId);
 });
 
 renderWidgets();
