@@ -1004,8 +1004,12 @@ def transaction_autocomplete(request, account_id):
 def _get_account_ids(account, include_subaccounts=False):
     ids = [account.pk]
     if include_subaccounts:
+        visited = {account.pk}
         def collect(acc):
             for child in acc.children.all():
+                if child.pk in visited:
+                    continue
+                visited.add(child.pk)
                 ids.append(child.pk)
                 collect(child)
         collect(account)
@@ -1022,8 +1026,8 @@ def reconcile_start(request, account_id):
     from datetime import date as date_type
     try:
         date_type.fromisoformat(statement_date)
-        Decimal(ending_balance.replace(',', '.'))
-    except Exception:
+        _parse_finite_decimal(ending_balance)
+    except ValueError:
         messages.error(request, 'Invalid date or ending balance.')
         return redirect('account_register', account_id=account_id)
     request.session[f'reconcile_{account_id}'] = {
@@ -1045,7 +1049,7 @@ def reconcile_view(request, account_id):
         return redirect('account_register', account_id=account_id)
 
     statement_date = params['statement_date']
-    ending_balance = Decimal(params['ending_balance'].replace(',', '.'))
+    ending_balance = _parse_finite_decimal(params['ending_balance'])
     include_subaccounts = params.get('include_subaccounts', False)
 
     account_ids = _get_account_ids(account, include_subaccounts)
@@ -1095,6 +1099,9 @@ def reconcile_view(request, account_id):
 
 @login_required
 def reconcile_done(request, account_id):
+    from datetime import date as date_type
+    from django.db.models.functions import Coalesce
+
     if request.method != 'POST':
         return redirect('account_register', account_id=account_id)
     account = get_object_or_404(Account, pk=account_id)
@@ -1102,13 +1109,65 @@ def reconcile_done(request, account_id):
     params = request.session.get(session_key)
     if not params:
         return redirect('account_register', account_id=account_id)
-    statement_date = params['statement_date']
-    selected_ids = request.POST.getlist('selected_splits')
-    from datetime import date as date_type
-    rec_date = date_type.fromisoformat(statement_date)
-    updated = Split.objects.filter(pk__in=selected_ids).update(
-        reconciled=True, reconcile_date=rec_date, confirmed=True
-    )
+
+    try:
+        rec_date = date_type.fromisoformat(params['statement_date'])
+        ending_balance = _parse_finite_decimal(params['ending_balance'])
+    except (KeyError, ValueError):
+        request.session.pop(session_key, None)
+        messages.error(request, 'Invalid reconciliation session parameters.')
+        return redirect('account_register', account_id=account_id)
+
+    raw_ids = request.POST.getlist('selected_splits')
+    parsed_ids = []
+    for raw_id in raw_ids:
+        try:
+            pid = int(raw_id)
+        except (TypeError, ValueError):
+            messages.error(request, 'Invalid split selection.')
+            return redirect('reconcile_view', account_id=account_id)
+        if pid <= 0:
+            messages.error(request, 'Invalid split selection.')
+            return redirect('reconcile_view', account_id=account_id)
+        parsed_ids.append(pid)
+    parsed_ids = list(dict.fromkeys(parsed_ids))
+
+    include_subaccounts = bool(params.get('include_subaccounts', False))
+    account_ids = _get_account_ids(account, include_subaccounts)
+
+    with db_transaction.atomic():
+        eligible_qs = Split.objects.filter(
+            pk__in=parsed_ids,
+            account_id__in=account_ids,
+            reconciled=False,
+            transaction__post_date__lte=rec_date,
+        )
+        if eligible_qs.count() != len(parsed_ids):
+            messages.error(request, 'One or more selected splits are not eligible for this reconciliation.')
+            return redirect('reconcile_view', account_id=account_id)
+
+        starting_balance = (
+            Split.objects.filter(account_id__in=account_ids, reconciled=True)
+            .aggregate(s=Sum(Coalesce('quantity_num', 'value_num')))['s'] or Decimal('0')
+        ) * account.normal_balance
+
+        selected_total = (
+            eligible_qs.aggregate(s=Sum(Coalesce('quantity_num', 'value_num')))['s'] or Decimal('0')
+        ) * account.normal_balance
+
+        reconciled_balance = starting_balance + selected_total
+        difference = ending_balance - reconciled_balance
+        if abs(difference) >= Decimal('0.005'):
+            messages.error(
+                request,
+                f'Reconciliation cannot be finalized while difference is non-zero ({difference:+.2f}).',
+            )
+            return redirect('reconcile_view', account_id=account_id)
+
+        updated = eligible_qs.update(
+            reconciled=True, reconcile_date=rec_date, confirmed=True
+        )
+
     del request.session[session_key]
     messages.success(request, f'Reconciliation complete — {updated} transaction(s) marked as reconciled.')
     return redirect('account_register', account_id=account_id)
