@@ -27,7 +27,7 @@ jobs:
     environment: production          # optional: adds deployment history & approval gate
     steps:
       - name: Deploy tag ${{ github.ref_name }} to VM via SSH
-        uses: appleboy/ssh-action@v1.2.0
+        uses: appleboy/ssh-action@v1.2.5
         with:
           host: ${{ secrets.VM_HOST }}
           username: ${{ secrets.VM_USER }}
