@@ -1,4 +1,4 @@
-asgiref==3.11.1
+asgiref==3.14.0
 Django>=5.2.15
 sqlparse==0.6.1
 typing_extensions==4.15.0
