@@ -72,21 +72,56 @@ def logout_view(request):
 
 @login_required
 def dashboard(request):
-    ASSET_TYPES = [Account.ASSET, Account.BANK, Account.CASH, Account.RECEIVABLE,
-                   Account.STOCK, Account.MUTUAL]
-    LIAB_TYPES  = [Account.LIABILITY, Account.CREDIT, Account.PAYABLE]
+    from django.db.models.functions import Coalesce
 
-    def sum_types(types, negate=False):
-        result = (
-            Split.objects.filter(account__account_type__in=types)
-            .aggregate(total=Sum('value_num'))['total'] or Decimal('0')
+    ASSET_TYPES = {Account.ASSET, Account.BANK, Account.CASH, Account.RECEIVABLE,
+                   Account.STOCK, Account.MUTUAL}
+    LIAB_TYPES  = {Account.LIABILITY, Account.CREDIT, Account.PAYABLE}
+
+    base_currency = SystemSettings.get().base_currency or 'EUR'
+    raw_by_account = {
+        row['account_id']: (row['total'] or Decimal('0'))
+        for row in Split.objects.values('account_id').annotate(
+            total=Sum(Coalesce('quantity_num', 'value_num'))
         )
-        return -result if negate else result
+    }
 
-    assets     = sum_types(ASSET_TYPES)
-    liabilities = sum_types(LIAB_TYPES, negate=True)
-    income     = sum_types([Account.INCOME], negate=True)
-    expenses   = sum_types([Account.EXPENSE])
+    rate_cache = {}
+    missing_prices = set()
+
+    def convert_to_base(acc, raw_balance):
+        if raw_balance == Decimal('0'):
+            return Decimal('0')
+        ccy = acc.commodity_mnemonic
+        if ccy == base_currency:
+            return raw_balance
+        if ccy not in rate_cache:
+            rate_cache[ccy] = get_price(ccy, base_currency)
+        rate = rate_cache[ccy]
+        if rate is None:
+            missing_prices.add(f'{ccy}/{base_currency}')
+            return Decimal('0')
+        return raw_balance * rate
+
+    assets = Decimal('0')
+    liabilities = Decimal('0')
+    income = Decimal('0')
+    expenses = Decimal('0')
+
+    for acc in Account.objects.filter(
+        account_type__in=ASSET_TYPES | LIAB_TYPES | {Account.INCOME, Account.EXPENSE}
+    ):
+        raw = raw_by_account.get(acc.pk, Decimal('0'))
+        converted = convert_to_base(acc, raw)
+        if acc.account_type in ASSET_TYPES:
+            assets += converted
+        elif acc.account_type in LIAB_TYPES:
+            liabilities += -converted
+        elif acc.account_type == Account.INCOME:
+            income += -converted
+        elif acc.account_type == Account.EXPENSE:
+            expenses += converted
+
     net_worth = assets - liabilities
     net_income = income - expenses
 
@@ -100,6 +135,8 @@ def dashboard(request):
         'expenses': expenses,
         'net_worth': net_worth,
         'net_income': net_income,
+        'base_currency': base_currency,
+        'missing_prices': sorted(missing_prices),
         'account_tree': account_tree,
         'recent_txns': recent_txns,
     })
@@ -1247,25 +1284,54 @@ def accounts_overview(request):
             by_id[a.parent_id].child_list.append(a)
 
     cum_cache = {}
-    def cum_balance(acc_id):
+    rate_cache = {}
+    missing_prices = set()
+
+    def cum_balance(acc_id, visiting=None):
         if acc_id in cum_cache:
             return cum_cache[acc_id]
+        if visiting is None:
+            visiting = set()
+        if acc_id in visiting:
+            return Decimal('0')
+        visiting.add(acc_id)
+        acc = by_id[acc_id]
         total = direct[acc_id]
         for child_id in children_map[acc_id]:
-            total += cum_balance(child_id)
+            child = by_id[child_id]
+            child_total = cum_balance(child_id, visiting)
+            if child_total == Decimal('0'):
+                continue
+            if child.commodity_mnemonic == acc.commodity_mnemonic:
+                total += child_total
+            else:
+                pair = (child.commodity_mnemonic, acc.commodity_mnemonic)
+                if pair not in rate_cache:
+                    rate_cache[pair] = get_price(pair[0], pair[1])
+                rate = rate_cache[pair]
+                if rate is not None:
+                    total += child_total * rate
+                else:
+                    missing_prices.add(f'{pair[0]}/{pair[1]}')
+        visiting.remove(acc_id)
         cum_cache[acc_id] = total
         return total
 
     for a in all_accounts:
         a.cum_balance = cum_balance(a.pk) * a.normal_balance
 
-    # Flatten tree with depth
-    def flatten(nodes, depth=0, ancestor_has_more=None):
+    # Flatten tree with depth (cycle-safe)
+    def flatten(nodes, depth=0, ancestor_has_more=None, seen=None):
         if ancestor_has_more is None:
             ancestor_has_more = []
+        if seen is None:
+            seen = set()
         result = []
         sorted_nodes = sorted(nodes, key=lambda x: x.name)
         for i, node in enumerate(sorted_nodes):
+            if node.pk in seen:
+                continue
+            seen.add(node.pk)
             is_last = (i == len(sorted_nodes) - 1)
             result.append({
                 'account': node,
@@ -1274,7 +1340,7 @@ def accounts_overview(request):
                 'ancestor_has_more': list(ancestor_has_more),
             })
             if node.child_list:
-                result.extend(flatten(node.child_list, depth + 1, ancestor_has_more + [not is_last]))
+                result.extend(flatten(node.child_list, depth + 1, ancestor_has_more + [not is_last], seen))
         return result
 
     raw_roots = [a for a in all_accounts if a.parent_id is None]
@@ -1287,6 +1353,7 @@ def accounts_overview(request):
 
     return render(request, 'ledger/accounts.html', {
         'flat': flat,
+        'missing_prices': sorted(missing_prices),
         'account_tree': [],  # no sidebar needed
     })
 
@@ -1450,7 +1517,10 @@ def networth_report_data(request):
 
     account_ids = [int(x) for x in account_ids_str.split(',') if x.strip().isdigit()] if account_ids_str.strip() else []
     if not account_ids:
-        return JsonResponse({'dates': [], 'assets': [], 'liabilities': [], 'net_worth': [], 'currency': report_currency})
+        return JsonResponse({
+            'dates': [], 'assets': [], 'liabilities': [], 'net_worth': [],
+            'currency': report_currency, 'missing_prices': [],
+        })
 
     ASSET_TYPES = {Account.ASSET, Account.BANK, Account.CASH, Account.RECEIVABLE, Account.STOCK, Account.MUTUAL}
     LIAB_TYPES  = {Account.LIABILITY, Account.CREDIT, Account.PAYABLE}
@@ -1474,12 +1544,14 @@ def networth_report_data(request):
 
     # Cache exchange rates to avoid repeated DB lookups
     price_cache = {}
+    missing_prices = set()
+
     def cached_price(mnemonic, d):
         if mnemonic == report_currency:
             return Decimal('1')
         key = (mnemonic, d)
         if key not in price_cache:
-            price_cache[key] = get_price(mnemonic, report_currency, d) or Decimal('1')
+            price_cache[key] = get_price(mnemonic, report_currency, d)
         return price_cache[key]
 
     result = {'dates': [], 'assets': [], 'liabilities': [], 'net_worth': []}
@@ -1487,8 +1559,14 @@ def networth_report_data(request):
         assets_total = Decimal('0')
         liab_total   = Decimal('0')
         for acc in accounts:
-            native_bal = sum(amt for dt, amt in splits_by_account[acc.pk] if dt <= d) * acc.normal_balance
-            converted  = native_bal * cached_price(acc.commodity_mnemonic, d)
+            native_bal = sum((amt for dt, amt in splits_by_account[acc.pk] if dt <= d), Decimal('0')) * acc.normal_balance
+            if native_bal == Decimal('0'):
+                continue
+            rate = cached_price(acc.commodity_mnemonic, d)
+            if rate is None:
+                missing_prices.add(f'{acc.commodity_mnemonic}/{report_currency}')
+                continue
+            converted = native_bal * rate
             if acc.account_type in ASSET_TYPES:
                 assets_total += converted
             elif acc.account_type in LIAB_TYPES:
@@ -1499,6 +1577,7 @@ def networth_report_data(request):
         result['net_worth'].append(round(float(assets_total - liab_total), 2))
 
     result['currency'] = report_currency
+    result['missing_prices'] = sorted(missing_prices)
     return JsonResponse(result)
 
 
@@ -1602,11 +1681,11 @@ def _flow_report_data(request, mode):
 
     account_ids = [int(x) for x in account_ids_str.split(',') if x.strip().isdigit()] if account_ids_str.strip() else []
     if not account_ids:
-        return JsonResponse({'dates': [], 'categories': [], 'currency': report_currency})
+        return JsonResponse({'dates': [], 'categories': [], 'currency': report_currency, 'missing_prices': []})
 
     accounts = list(Account.objects.filter(pk__in=account_ids, account_type__in=FLOW_TYPES))
     if not accounts:
-        return JsonResponse({'dates': [], 'categories': [], 'currency': report_currency})
+        return JsonResponse({'dates': [], 'categories': [], 'currency': report_currency, 'missing_prices': []})
 
     all_accounts_list = list(Account.objects.all())
     accounts_by_id    = {a.pk: a for a in all_accounts_list}
@@ -1652,12 +1731,14 @@ def _flow_report_data(request, mode):
         splits_by_account[s.account_id].append((s.transaction.post_date, amt))
 
     price_cache = {}
+    missing_prices = set()
+
     def cached_price(mnemonic, d):
         if mnemonic == report_currency:
             return Decimal('1')
         key = (mnemonic, d)
         if key not in price_cache:
-            price_cache[key] = get_price(mnemonic, report_currency, d) or Decimal('1')
+            price_cache[key] = get_price(mnemonic, report_currency, d)
         return price_cache[key]
 
     n = len(interval_starts)
@@ -1669,11 +1750,17 @@ def _flow_report_data(request, mode):
         for i, istart in enumerate(interval_starts):
             iend = interval_starts[i + 1] - timedelta(days=1) if i + 1 < n else end
             period_total = sum(
-                amt for dt, amt in splits_by_account[acc.pk]
-                if istart <= dt <= iend
+                (amt for dt, amt in splits_by_account[acc.pk] if istart <= dt <= iend),
+                Decimal('0'),
             )
             display = period_total * acc.normal_balance
-            category_data[cat.pk][i] += display * cached_price(commodity, istart)
+            if display == Decimal('0'):
+                continue
+            rate = cached_price(commodity, istart)
+            if rate is None:
+                missing_prices.add(f'{commodity}/{report_currency}')
+                continue
+            category_data[cat.pk][i] += display * rate
 
     result_categories = []
     for cat_id, cat_acc in cat_accounts.items():
@@ -1683,15 +1770,16 @@ def _flow_report_data(request, mode):
             'name':      cat_acc.name,
             'full_name': cat_acc.full_path(),
             'data':      data,
-            'total':     round(float(sum(abs(v) for v in category_data[cat_id])), 2),
+            'total':     round(float(sum(category_data[cat_id], Decimal('0'))), 2),
         })
 
     result_categories.sort(key=lambda c: c['total'], reverse=True)
 
     return JsonResponse({
-        'dates':      [str(d) for d in interval_starts],
-        'categories': result_categories,
-        'currency':   report_currency,
+        'dates':          [str(d) for d in interval_starts],
+        'categories':     result_categories,
+        'currency':       report_currency,
+        'missing_prices': sorted(missing_prices),
     })
 
 

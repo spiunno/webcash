@@ -85,6 +85,12 @@ window.CURRENT_TAB = {id:'accounts', label:'Accounts', url:'{% url "accounts_ove
   .acc-row[data-depth="0"] td:first-child { border-left: 3px solid var(--accent); }
   .acc-row[data-depth="1"] td:first-child { border-left: 3px solid transparent; }
 </style>
+{% if missing_prices %}
+<div class="message error" style="margin-bottom:12px;">
+  Missing exchange rates for <strong>{{ missing_prices|join:", " }}</strong> — those child balances are excluded from parent rollups.
+  <a href="{% url 'price_list' %}" style="color:inherit;text-decoration:underline;margin-left:6px;">Update prices</a>
+</div>
+{% endif %}
 <div style="display:flex;justify-content:flex-end;margin-bottom:12px">
   <a href="{% url 'account_new' %}" class="btn btn-primary">+ New Account</a>
 </div>
@@ -139,8 +145,8 @@ window.CURRENT_TAB = {id:'accounts', label:'Accounts', url:'{% url "accounts_ove
         <td style="font-size:.78rem;color:var(--text-muted);">{{ acc.get_account_type_display }}</td>
         <td style="font-size:.82rem;color:var(--text-muted);">{{ acc.description|truncatechars:60 }}</td>
         <td class="amount" style="{% if acc.cum_balance >= 0 %}color:var(--success);{% else %}color:var(--danger);{% endif %}
-              {% if row.depth == 0 %}font-weight:700;{% endif %}">
-          {% if not acc.placeholder %}{{ acc.cum_balance|num:prefs }} <span class="ccy-tag">{{ acc.commodity_mnemonic }}</span>{% endif %}
+              {% if row.depth == 0 %}font-weight:700;{% endif %}{% if acc.placeholder %}opacity:.85;{% endif %}">
+          {{ acc.cum_balance|num:prefs }} <span class="ccy-tag">{{ acc.commodity_mnemonic }}</span>
         </td>
         <td style="width:50px;padding:4px 8px;text-align:right;">
           <a href="{% url 'account_edit' acc.id %}" style="font-size:.75rem;color:var(--text-muted);text-decoration:none;opacity:0;" class="acc-edit-btn">Edit</a>
