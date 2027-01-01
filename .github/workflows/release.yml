@@ -1,0 +1,43 @@
+name: Release & Deploy
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write  # for creating the GitHub Release
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - run: pip install -r requirements.txt
+      - run: python manage.py check
+      - run: python manage.py makemigrations --check --dry-run
+      - run: python manage.py test
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    environment: production          # optional: adds deployment history & approval gate
+    steps:
+      - name: Deploy tag ${{ github.ref_name }} to VM via SSH
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.VM_HOST }}
+          username: ${{ secrets.VM_USER }}
+          key: ${{ secrets.VM_SSH_KEY }}
+          script: /home/webcash/deploy.sh "${{ github.ref_name }}"
+
+  github-release:
+    needs: deploy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
