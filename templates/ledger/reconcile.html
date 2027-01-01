@@ -235,8 +235,13 @@ window.CURRENT_TAB = {id:'account-{{ account.id }}', label:'{{ account.name|esca
   const ENDING = {{ ending_balance|stringformat:'f' }};
   const CCY    = '{{ account.commodity_mnemonic|escapejs }}';
 
+  function escHtml(s) {
+    return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+  const SAFE_CCY = escHtml(CCY);
+
   function fmt(n) {
-    return n.toFixed(2) + ' <span class="ccy-tag">' + CCY + '</span>';
+    return n.toFixed(2) + ' <span class="ccy-tag">' + SAFE_CCY + '</span>';
   }
 
   function recompute() {
@@ -251,19 +256,19 @@ window.CURRENT_TAB = {id:'account-{{ account.id }}', label:'{{ account.name|esca
       outCount++;
     });
 
-    document.getElementById('in-total').innerHTML  = inTotal.toFixed(2)  + ' <span class="ccy-tag">' + CCY + '</span>';
-    document.getElementById('out-total').innerHTML = outTotal.toFixed(2) + ' <span class="ccy-tag">' + CCY + '</span>';
+    document.getElementById('in-total').innerHTML  = fmt(inTotal);
+    document.getElementById('out-total').innerHTML = fmt(outTotal);
     document.getElementById('in-count').textContent  = inCount  + ' selected';
     document.getElementById('out-count').textContent = outCount + ' selected';
 
     const reconciledBalance = START + inTotal - outTotal;
     const diff = ENDING - reconciledBalance;
 
-    document.getElementById('rec-balance').innerHTML = reconciledBalance.toFixed(2) + ' <span class="ccy-tag">' + CCY + '</span>';
+    document.getElementById('rec-balance').innerHTML = fmt(reconciledBalance);
 
     const diffEl = document.getElementById('rec-diff');
     const sign = diff > 0 ? '+' : '';
-    diffEl.innerHTML = sign + diff.toFixed(2) + ' <span class="ccy-tag">' + CCY + '</span>';
+    diffEl.innerHTML = sign + fmt(diff);
     diffEl.className = 'ind-value ' + (diff < -0.005 ? 'diff-negative' : diff > 0.005 ? 'diff-positive' : 'diff-zero');
 
     const doneBtn = document.getElementById('rec-done-btn');

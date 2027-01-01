@@ -217,6 +217,12 @@ class UserPreferences(models.Model):
         obj, _ = cls.objects.get_or_create(user=user)
         return obj
 
+    @property
+    def safe_accent_color(self):
+        """Return accent_color only if it is in the allowed palette, else default."""
+        allowed = {code for code, _ in self.ACCENT_CHOICES}
+        return self.accent_color if self.accent_color in allowed else '#4a9238'
+
     def format_amount(self, value):
         """Format a Decimal value according to user preferences."""
         if self.decimal_separator == ',':

@@ -145,8 +145,12 @@ window.CURRENT_TAB = {id:'report-networth', label:'Net Worth', url:'{% url "netw
 
 </div>
 
+{{ accounts_data|json_script:"nw-accounts-data" }}
 <script>
-const ACCOUNTS = {{ accounts_json|safe }};
+const ACCOUNTS = JSON.parse(document.getElementById('nw-accounts-data').textContent);
+function escHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
 /* ── Date preset helpers ────────────────────────────────────── */
 function fmtDate(d) {
   return d.getFullYear() + '-' +
@@ -233,15 +237,16 @@ function renderNode(a, depth) {
   const checked = checkedIds.has(a.id) ? ' checked' : '';
   const cls = ['acct-node', a.hidden?'acct-hidden':'', a.placeholder?'acct-placeholder':''].filter(Boolean).join(' ');
 
+  const aid = Number(a.id);
   let h = `<div class="${cls}" style="padding-left:${pad}px">`;
   if (a.placeholder) {
     h += `<span class="acct-chevron">▸</span>`;
   } else {
-    h += `<input type="checkbox" data-id="${a.id}"${checked} onchange="toggleAcct(${a.id},this.checked)">`;
+    h += `<input type="checkbox" data-id="${aid}"${checked} onchange="toggleAcct(${aid},this.checked)">`;
   }
-  h += `<span class="acct-name" title="${a.type} · ${a.commodity}">${a.name}</span>`;
+  h += `<span class="acct-name" title="${escHtml(a.type)} · ${escHtml(a.commodity)}">${escHtml(a.name)}</span>`;
   if (children.length && !a.placeholder) {
-    h += `<button class="btn-link" onclick="selectChildren(${a.id})" title="Select all descendants">+sub</button>`;
+    h += `<button class="btn-link" onclick="selectChildren(${aid})" title="Select all descendants">+sub</button>`;
   }
   h += `</div>`;
   children.forEach(c => { h += renderNode(c, depth+1); });
@@ -397,12 +402,20 @@ function renderSavedConfigs() {
   }
   el.innerHTML = configs.map(c => `
     <div class="saved-cfg-row">
-      <span class="saved-cfg-name" title="Saved ${c.savedAt}">${c.name}</span>
-      <button class="btn-sm" onclick="loadConfig('${c.id}')">Open</button>
-      <button class="btn-sm" onclick="togglePin('${c.id}')" title="${c.pinned ? 'Remove from dashboard' : 'Pin to dashboard'}">${c.pinned ? '📌' : '☆'}</button>
-      <button class="btn-sm btn-sm-del" onclick="deleteConfig('${c.id}')" title="Delete">✕</button>
+      <span class="saved-cfg-name" title="Saved ${escHtml(c.savedAt)}">${escHtml(c.name)}</span>
+      <button class="btn-sm" data-action="load" data-id="${escHtml(c.id)}">Open</button>
+      <button class="btn-sm" data-action="pin" data-id="${escHtml(c.id)}" title="${c.pinned ? 'Remove from dashboard' : 'Pin to dashboard'}">${c.pinned ? '📌' : '☆'}</button>
+      <button class="btn-sm btn-sm-del" data-action="delete" data-id="${escHtml(c.id)}" title="Delete">✕</button>
     </div>`).join('');
 }
+document.getElementById('saved-configs-list').addEventListener('click', e => {
+  const btn = e.target.closest('button[data-action]');
+  if (!btn) return;
+  const id = btn.dataset.id;
+  if (btn.dataset.action === 'load') loadConfig(id);
+  else if (btn.dataset.action === 'pin') togglePin(id);
+  else if (btn.dataset.action === 'delete') deleteConfig(id);
+});
 
 function toggleSavePanel() {
   const p = document.getElementById('save-panel');
@@ -670,10 +683,10 @@ function renderTable(data, cur) {
   data.dates.forEach((d,i) => {
     const nw = data.net_worth[i];
     h += `<tr>
-      <td>${d}</td>
-      <td class="amount positive">${fmtAmt(data.assets[i], cur)}</td>
-      <td class="amount negative">${fmtAmt(data.liabilities[i], cur)}</td>
-      <td class="amount ${nw>=0?'positive':'negative'}">${fmtAmt(nw, cur)}</td>
+      <td>${escHtml(d)}</td>
+      <td class="amount positive">${escHtml(fmtAmt(data.assets[i], cur))}</td>
+      <td class="amount negative">${escHtml(fmtAmt(data.liabilities[i], cur))}</td>
+      <td class="amount ${nw>=0?'positive':'negative'}">${escHtml(fmtAmt(nw, cur))}</td>
     </tr>`;
   });
   h += `</tbody></table>`;

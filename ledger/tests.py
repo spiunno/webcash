@@ -550,3 +550,121 @@ class RegisterAndFormWorkflowTests(TestCase):
         resp = self.client.get(f'/transaction/{self.txn.pk}/edit/')
         self.assertEqual(resp.status_code, 200)
         self.assertContains(resp, "fxRow.dataset.fxAttached === '1'")
+
+
+class XssAndCssInjectionSecurityTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user('secuser', password='testpassword123')
+        self.client.force_login(self.user)
+        self.xss_name = '</script><script>alert(1)</script><img src=x onerror=alert(2)>'
+        self.asset = Account.objects.create(
+            name=self.xss_name, account_type=Account.BANK, commodity_mnemonic='EUR',
+        )
+        self.expense = Account.objects.create(
+            name=self.xss_name, account_type=Account.EXPENSE, commodity_mnemonic='EUR',
+        )
+        self.txn = Transaction.objects.create(
+            post_date=date(2026, 4, 1), description=self.xss_name, currency='EUR',
+        )
+        Split.objects.create(transaction=self.txn, account=self.asset, value_num=Decimal('-25.00'))
+        Split.objects.create(transaction=self.txn, account=self.expense, value_num=Decimal('25.00'))
+
+    def test_networth_report_escapes_script_breakout_with_json_script(self):
+        resp = self.client.get('/reports/networth/')
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode()
+        self.assertNotIn('</script><script>alert(1)', html)
+        self.assertIn('id="nw-accounts-data" type="application/json"', html)
+        self.assertIn('escHtml(a.name)', html)
+
+    def test_flow_reports_escape_script_breakout_with_json_script(self):
+        for url in ('/reports/income/', '/reports/expense/'):
+            resp = self.client.get(url)
+            self.assertEqual(resp.status_code, 200)
+            html = resp.content.decode()
+            self.assertNotIn('</script><script>alert(1)', html)
+            self.assertIn('id="flow-accounts-data" type="application/json"', html)
+            self.assertIn('escHtml(a.name)', html)
+
+    def test_transaction_edit_uses_json_script_for_account_currencies(self):
+        evil_ccy = '</script><script>x()</script>'
+        Account.objects.filter(pk=self.asset.pk).update(commodity_mnemonic=evil_ccy)
+        resp = self.client.get(f'/transaction/{self.txn.pk}/edit/')
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode()
+        self.assertNotIn(evil_ccy, html)
+        self.assertIn('id="acct-ccys-data" type="application/json"', html)
+
+    def test_new_transaction_partial_avoids_innerhtml_in_autocomplete(self):
+        resp = self.client.get(f'/account/{self.asset.pk}/new/?partial=1')
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode()
+        self.assertNotIn('acDrop.innerHTML', html)
+        self.assertIn('descSpan.textContent = r.description', html)
+        self.assertIn('value="${escHtml(memo)}"', html)
+
+    def test_preferences_rejects_invalid_choices_and_css_injection(self):
+        prefs = UserPreferences.for_user(self.user)
+        orig_accent = prefs.accent_color
+        orig_lang = prefs.language
+        resp = self.client.post('/preferences/', {
+            'language': 'xx',
+            'date_format': '%Y;evil',
+            'decimal_separator': ';',
+            'currency_symbol': '€',
+            'currency_before': '1',
+            'accent_color': 'red; background:url(x)',
+            'show_hidden_accounts': '0',
+        })
+        self.assertEqual(resp.status_code, 200)
+        self.assertFalse(resp.context['saved'])
+        prefs.refresh_from_db()
+        self.assertEqual(prefs.accent_color, orig_accent)
+        self.assertEqual(prefs.language, orig_lang)
+
+    def test_profile_preferences_rejects_invalid_accent_color(self):
+        prefs = UserPreferences.for_user(self.user)
+        orig_accent = prefs.accent_color
+        resp = self.client.post('/profile/', {
+            'section': 'preferences',
+            'language': 'en',
+            'date_format': '%Y-%m-%d',
+            'decimal_separator': '.',
+            'currency_symbol': '$',
+            'currency_before': '1',
+            'accent_color': '#000000;position:fixed',
+            'show_hidden_accounts': '0',
+        })
+        self.assertEqual(resp.status_code, 200)
+        self.assertIsNone(resp.context['saved_section'])
+        prefs.refresh_from_db()
+        self.assertEqual(prefs.accent_color, orig_accent)
+
+    def test_preferences_accepts_valid_choices(self):
+        resp = self.client.post('/preferences/', {
+            'language': 'it',
+            'date_format': '%d/%m/%Y',
+            'decimal_separator': ',',
+            'currency_symbol': '€',
+            'currency_before': '0',
+            'accent_color': '#3d8ef8',
+            'show_hidden_accounts': '1',
+        })
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.context['saved'])
+        prefs = UserPreferences.for_user(self.user)
+        self.assertEqual(prefs.language, 'it')
+        self.assertEqual(prefs.date_format, '%d/%m/%Y')
+        self.assertEqual(prefs.decimal_separator, ',')
+        self.assertEqual(prefs.accent_color, '#3d8ef8')
+        self.assertTrue(prefs.show_hidden_accounts)
+
+    def test_base_template_uses_safe_accent_color_defense_in_depth(self):
+        prefs = UserPreferences.for_user(self.user)
+        UserPreferences.objects.filter(pk=prefs.pk).update(accent_color='red;color:blue')
+        prefs.refresh_from_db()
+        self.assertEqual(prefs.safe_accent_color, '#4a9238')
+        resp = self.client.get('/')
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, 'style="--accent:#4a9238;"')
+        self.assertNotContains(resp, 'red;color:blue')

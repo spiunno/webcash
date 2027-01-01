@@ -703,7 +703,7 @@ def transaction_edit(request, txn_id):
         'account_tree': account_tree,
         'errors': errors,
         'back': back,
-        'account_currencies': json.dumps(account_currencies),
+        'account_currencies': account_currencies,
         'txn_currency': txn.currency,
     }
     if request.GET.get('partial') or request.POST.get('partial'):
@@ -1221,7 +1221,7 @@ def networth_report(request):
     prefs = UserPreferences.for_user(request.user)
     return render(request, 'ledger/networth_report.html', {
         'account_tree': account_tree,
-        'accounts_json': _json.dumps(accounts_json),
+        'accounts_data': accounts_json,
         'currencies': CURRENCIES,
         'prefs': prefs,
     })
@@ -1363,7 +1363,7 @@ def _flow_report_view(request, mode):
     prefs = UserPreferences.for_user(request.user)
     return render(request, 'ledger/flow_report.html', {
         'account_tree': account_tree,
-        'accounts_json': _json.dumps(accounts_json),
+        'accounts_data': accounts_json,
         'currencies': CURRENCIES,
         'prefs': prefs,
         'mode': mode,
@@ -1679,21 +1679,55 @@ def _save_account(request, acct):
 # Preferences
 # ---------------------------------------------------------------------------
 
+def _apply_preferences_post(prefs, post_data):
+    """Validate and apply submitted UserPreferences fields; return list of errors."""
+    valid_languages = {k for k, _ in UserPreferences.LANGUAGE_CHOICES}
+    valid_date_formats = {k for k, _ in UserPreferences.DATE_FORMAT_CHOICES}
+    valid_decimal_seps = {k for k, _ in UserPreferences.DECIMAL_SEP_CHOICES}
+    valid_accents = {k for k, _ in UserPreferences.ACCENT_CHOICES}
+
+    errors = []
+    language = post_data.get('language', prefs.language)
+    date_format = post_data.get('date_format', prefs.date_format)
+    decimal_separator = post_data.get('decimal_separator', prefs.decimal_separator)
+    accent_color = post_data.get('accent_color', prefs.accent_color)
+    currency_symbol = post_data.get('currency_symbol', prefs.currency_symbol).strip()[:5]
+
+    if language not in valid_languages:
+        errors.append('Invalid language selection.')
+    if date_format not in valid_date_formats:
+        errors.append('Invalid date format selection.')
+    if decimal_separator not in valid_decimal_seps:
+        errors.append('Invalid decimal separator selection.')
+    if accent_color not in valid_accents:
+        errors.append('Invalid accent color selection.')
+
+    if errors:
+        return errors
+
+    prefs.language = language
+    prefs.date_format = date_format
+    prefs.decimal_separator = decimal_separator
+    prefs.currency_symbol = currency_symbol or prefs.currency_symbol
+    prefs.currency_before = post_data.get('currency_before') == '1'
+    prefs.accent_color = accent_color
+    prefs.show_hidden_accounts = post_data.get('show_hidden_accounts') == '1'
+    prefs.save()
+    return []
+
+
 @login_required
 def preferences(request):
     account_tree = _build_tree()
     prefs = UserPreferences.for_user(request.user)
     saved = False
     if request.method == 'POST':
-        prefs.language = request.POST.get('language', prefs.language)
-        prefs.date_format = request.POST.get('date_format', prefs.date_format)
-        prefs.decimal_separator = request.POST.get('decimal_separator', prefs.decimal_separator)
-        prefs.currency_symbol = request.POST.get('currency_symbol', prefs.currency_symbol)[:5]
-        prefs.currency_before = request.POST.get('currency_before') == '1'
-        prefs.accent_color = request.POST.get('accent_color', prefs.accent_color)
-        prefs.show_hidden_accounts = request.POST.get('show_hidden_accounts') == '1'
-        prefs.save()
-        saved = True
+        errors = _apply_preferences_post(prefs, request.POST)
+        if errors:
+            for err in errors:
+                messages.error(request, err)
+        else:
+            saved = True
     return render(request, 'ledger/preferences.html', {
         'prefs': prefs,
         'account_tree': account_tree,
@@ -1741,15 +1775,12 @@ def profile(request):
                 saved_section = 'password'
 
         elif section == 'preferences':
-            prefs.language = request.POST.get('language', prefs.language)
-            prefs.date_format = request.POST.get('date_format', prefs.date_format)
-            prefs.decimal_separator = request.POST.get('decimal_separator', prefs.decimal_separator)
-            prefs.currency_symbol = request.POST.get('currency_symbol', prefs.currency_symbol)[:5]
-            prefs.currency_before = request.POST.get('currency_before') == '1'
-            prefs.accent_color = request.POST.get('accent_color', prefs.accent_color)
-            prefs.show_hidden_accounts = request.POST.get('show_hidden_accounts') == '1'
-            prefs.save()
-            saved_section = 'preferences'
+            errors = _apply_preferences_post(prefs, request.POST)
+            if errors:
+                for err in errors:
+                    messages.error(request, err)
+            else:
+                saved_section = 'preferences'
 
     return render(request, 'ledger/profile.html', {
         'prefs': prefs,
