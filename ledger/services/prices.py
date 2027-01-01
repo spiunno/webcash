@@ -6,7 +6,9 @@ import json
 import urllib.parse
 import urllib.request
 
-from ledger.models import CURRENCIES, Price
+from django.db.models import F
+
+from ledger.models import CURRENCIES, Price, Split
 
 VALID_CURRENCY_CODES = {code for code, _ in CURRENCIES}
 MIN_PRICE_DAYS = 1
@@ -75,9 +77,21 @@ class PriceLookupCache:
 
     Matches ``ledger.models.get_price()`` semantics (direct lookup on or before
     ``on_date``, falling back to inverse ``1 / rate``), without per-point queries.
+
+    When ``include_implied=True`` (the default) and no explicit ``Price`` row
+    exists for a commodity on or before ``on_date``, lazily falls back to the
+    most recent implied unit price (``value_num / quantity_num``) derived from
+    cross-commodity transaction splits (e.g. stock, bond, or ETF purchases).
     """
 
-    def __init__(self, max_date=None):
+    def __init__(self, max_date=None, include_implied=True):
+        self._max_date = max_date
+        self._include_implied = include_implied
+        self._implied_loaded = False
+        self._implied_dates = defaultdict(list)
+        self._implied_values = defaultdict(list)
+        self._implied_currencies_for = defaultdict(set)
+
         qs = Price.objects.all()
         if max_date is not None:
             qs = qs.filter(date__lte=max_date)
@@ -91,23 +105,95 @@ class PriceLookupCache:
             self._dates[key].append(dt)
             self._values[key].append(val)
 
-    def _latest_on_or_before(self, commodity, currency, on_date):
-        dates = self._dates.get((commodity, currency))
+    def _load_implied(self):
+        if self._implied_loaded:
+            return
+        self._implied_loaded = True
+        qs = (
+            Split.objects
+            .filter(quantity_num__isnull=False)
+            .exclude(quantity_num=0)
+            .exclude(value_num=0)
+            .exclude(account__commodity_mnemonic=F('transaction__currency'))
+        )
+        if self._max_date is not None:
+            qs = qs.filter(transaction__post_date__lte=self._max_date)
+        qs = qs.order_by('transaction__post_date', 'pk').values_list(
+            'account__commodity_mnemonic',
+            'transaction__currency',
+            'transaction__post_date',
+            'value_num',
+            'quantity_num',
+        )
+        for commodity, txn_ccy, dt, val_num, qty_num in qs:
+            unit_price = val_num / qty_num
+            if unit_price <= 0:
+                continue
+            key = (commodity, txn_ccy)
+            self._implied_dates[key].append(dt)
+            self._implied_values[key].append(unit_price)
+            self._implied_currencies_for[commodity].add(txn_ccy)
+
+    @staticmethod
+    def _latest_in(dates_map, values_map, commodity, currency, on_date):
+        dates = dates_map.get((commodity, currency))
         if not dates:
             return None
         idx = bisect_right(dates, on_date) - 1
         if idx < 0:
             return None
-        return self._values[(commodity, currency)][idx]
+        return values_map[(commodity, currency)][idx]
+
+    def _get_explicit(self, commodity_mnemonic, target_currency, d):
+        direct = self._latest_in(self._dates, self._values, commodity_mnemonic, target_currency, d)
+        if direct is not None:
+            return direct
+        inv = self._latest_in(self._dates, self._values, target_currency, commodity_mnemonic, d)
+        if inv:
+            return Decimal('1') / inv
+        return None
 
     def get(self, commodity_mnemonic, target_currency, on_date=None):
         if commodity_mnemonic == target_currency:
             return Decimal('1')
         d = on_date or date_type.today()
-        direct = self._latest_on_or_before(commodity_mnemonic, target_currency, d)
-        if direct is not None:
-            return direct
-        inv = self._latest_on_or_before(target_currency, commodity_mnemonic, d)
-        if inv:
-            return Decimal('1') / inv
+
+        # 1. Explicit Price table (direct, then inverse) always wins
+        explicit = self._get_explicit(commodity_mnemonic, target_currency, d)
+        if explicit is not None:
+            return explicit
+
+        if not self._include_implied:
+            return None
+
+        # 2. Lazily load implied unit prices from cross-commodity splits (1 query max)
+        self._load_implied()
+
+        # 2a. Direct implied split price (e.g. ENEL.MI bought in EUR)
+        direct_imp = self._latest_in(
+            self._implied_dates, self._implied_values, commodity_mnemonic, target_currency, d
+        )
+        if direct_imp is not None:
+            return direct_imp
+
+        # 2b. Inverse implied split price
+        inv_imp = self._latest_in(
+            self._implied_dates, self._implied_values, target_currency, commodity_mnemonic, d
+        )
+        if inv_imp:
+            return Decimal('1') / inv_imp
+
+        # 2c. One-hop bridge via an explicit FX rate (e.g. ETF bought in USD -> EUR)
+        for bridge_ccy in self._implied_currencies_for.get(commodity_mnemonic, ()):
+            if bridge_ccy == target_currency:
+                continue
+            imp_rate = self._latest_in(
+                self._implied_dates, self._implied_values, commodity_mnemonic, bridge_ccy, d
+            )
+            if imp_rate is None:
+                continue
+            fx_rate = self._get_explicit(bridge_ccy, target_currency, d)
+            if fx_rate is not None:
+                return imp_rate * fx_rate
+
         return None

@@ -165,7 +165,7 @@ class Split(models.Model):
 class Price(models.Model):
     """Exchange rate or security price: 1 unit of commodity_mnemonic = value_num units of currency."""
     commodity_namespace = models.CharField(max_length=20, default='CURRENCY')
-    commodity_mnemonic = models.CharField(max_length=20)
+    commodity_mnemonic = models.CharField(max_length=32)
     currency = models.CharField(max_length=32)
     date = models.DateField()
     value_num = models.DecimalField(max_digits=18, decimal_places=6)

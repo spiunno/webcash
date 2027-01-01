@@ -808,7 +808,7 @@ class RefactoringAndPerformanceTests(TestCase):
         )
 
         with self.assertNumQueries(1):
-            cache = PriceLookupCache(max_date=date(2025, 12, 31))
+            cache = PriceLookupCache(max_date=date(2025, 12, 31), include_implied=False)
 
         with self.assertNumQueries(0):
             self.assertEqual(cache.get('EUR', 'EUR', date(2025, 2, 1)), Decimal('1'))

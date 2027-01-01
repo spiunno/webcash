@@ -14,7 +14,7 @@ from .imports import (
     import_job_progress,
     import_job_status,
 )
-from .prices import exchange_rate_api, price_list, update_prices_ajax
+from .prices import exchange_rate_api, price_add, price_delete, price_list, update_prices_ajax
 from .reconcile import (
     _get_account_ids,
     reconcile_cancel,
@@ -76,6 +76,8 @@ __all__ = [
     'networth_report',
     'networth_report_data',
     'preferences',
+    'price_add',
+    'price_delete',
     'price_list',
     'profile',
     'reconcile_cancel',
