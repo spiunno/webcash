@@ -1298,6 +1298,139 @@ class PdfImporterTests(TestCase):
         self.assertEqual(stats2['transactions_skipped'], 2)
         self.assertEqual(self.card.balance(), Decimal('0'))
 
+    def test_amex_import_recognizes_cr_reversals_and_italian_foreign_amounts(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from ledger import amex_import
+
+        class _FakePdf:
+            def __init__(self, pages):
+                self.pages = pages
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        # Reproduces the issue #44 statement layout plus domestic/inline/interessi CR variants
+        # and an ADDEBITO IN C/C payment line that also carries CR (must not double-flip).
+        page_text = "\n".join([
+            "Carta xxxx-xxxxxx-12345",
+            "Data Contabilizzata in Descrizione dell'operazione Importo",
+            "operazione data",
+            "01.06.26 02.06.26 UNICOOP FIRENZE 31,95",
+            "TAN applicabile** 14,00 %",
+            "02.06.26 02.06.26 Scandic CPH Strandpark Kastrup 1.417,50 194,69",
+            "Corone Danesi CR",
+            "Tasso di Cambio 7.4628 + Commissione pari ad Euro 4,75",
+            "TAN applicabile** 14,00 %",
+            "03.06.26 04.06.26 HOTEL MILANO 100,00",
+            "TAN applicabile** 14,00 %",
+            "03.06.26 04.06.26 HOTEL MILANO 100,00",
+            "TAN applicabile** 14,00 % CR",
+            "05.06.26 05.06.26 ONLINE SHOP 20,00 CR",
+            "06.06.26 06.06.26 STANDALONE CREDIT 10,00",
+            "CR",
+            "10.06.26 10.06.26 ADDEBITO IN C/C SALVO BUON FINE 50,00",
+            "CR",
+            "Totale nuove spese 192,74",
+            "CR",
+            "INTERESSI, ALTRI ADDEBITI E ACCREDITI",
+            "15.06.26 15.06.26 CASHBACK BLU 25,00",
+            "CR",
+            "Totale interessi, altri addebiti e accrediti 25,00",
+            "CR",
+        ])
+        fake_pdf = _FakePdf([SimpleNamespace(extract_text=lambda: page_text)])
+        with mock.patch('ledger.amex_import.pdfplumber.open', return_value=fake_pdf):
+            stats1 = amex_import.import_file('dummy.pdf', self.card)
+            stats2 = amex_import.import_file('dummy.pdf', self.card)
+
+        self.assertEqual(stats1['transactions_created'], 8)
+        self.assertEqual(stats1['total_warnings'], [])
+        self.assertEqual(stats2['transactions_created'], 0)
+        self.assertEqual(stats2['transactions_skipped'], 8)
+
+        # Scandic reversal: foreign amount 1.417,50 stripped from description,
+        # credited (+194.69) on the credit card split and (-194.69) on counterpart.
+        scandic = Transaction.objects.get(description='Scandic CPH Strandpark Kastrup')
+        self.assertEqual(scandic.splits.get(account=self.card).value_num, Decimal('194.69'))
+        other_split = scandic.splits.exclude(account=self.card).get()
+        self.assertEqual(other_split.value_num, Decimal('-194.69'))
+
+        # Normal purchase is an expense (-31.95 on card)
+        unicoop = Transaction.objects.get(description='UNICOOP FIRENZE')
+        self.assertEqual(unicoop.splits.get(account=self.card).value_num, Decimal('-31.95'))
+
+        # Same-day purchase + reversal both imported and cancel out
+        hotel_splits = sorted(
+            Split.objects.filter(account=self.card, transaction__description='HOTEL MILANO')
+            .values_list('value_num', flat=True)
+        )
+        self.assertEqual(hotel_splits, [Decimal('-100.00'), Decimal('100.00')])
+
+        # Inline CR, standalone CR, ADDEBITO IN C/C + CR (no double flip), and interessi CR
+        self.assertEqual(
+            Transaction.objects.get(description='ONLINE SHOP').splits.get(account=self.card).value_num,
+            Decimal('20.00'),
+        )
+        self.assertEqual(
+            Transaction.objects.get(description='STANDALONE CREDIT').splits.get(account=self.card).value_num,
+            Decimal('10.00'),
+        )
+        self.assertEqual(
+            Transaction.objects.get(description='ADDEBITO IN C/C SALVO BUON FINE')
+            .splits.get(account=self.card).value_num,
+            Decimal('50.00'),
+        )
+        self.assertEqual(
+            Transaction.objects.get(description='CASHBACK BLU').splits.get(account=self.card).value_num,
+            Decimal('25.00'),
+        )
+
+        # Card balance (liability, normal_balance=-1):
+        # +31.95 - 194.69 + 100 - 100 - 20 - 10 - 50 - 25 = -267.74
+        self.assertEqual(self.card.balance(), Decimal('-267.74'))
+
+    def test_amex_import_ignores_cr_outside_amount_column_when_coords_available(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from ledger import amex_import
+
+        class _FakePdf:
+            def __init__(self, pages):
+                self.pages = pages
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        lines = [
+            {"text": "Carta xxxx-xxxxxx-12345", "x0": 30, "x1": 200},
+            {"text": "Data Contabilizzata in Descrizione dell'operazione Importo", "x0": 30, "x1": 560},
+            {"text": "operazione data", "x0": 30, "x1": 150},
+            # Normal purchase followed by a description-column line ending in 'CR' (e.g. Cremona)
+            {"text": "01.06.26 02.06.26 BIANCHI SRL 40,00", "x0": 30, "x1": 560},
+            {"text": "CREMONA CR", "x0": 140, "x1": 260},
+            # Actual reversal with CR in the right-hand Importo column
+            {"text": "02.06.26 02.06.26 Scandic CPH Strandpark Kastrup 1.417,50 194,69", "x0": 30, "x1": 560},
+            {"text": "Corone Danesi CR", "x0": 380, "x1": 560},
+            {"text": "Totale nuove spese 154,69", "x0": 30, "x1": 560},
+            {"text": "CR", "x0": 540, "x1": 560},
+        ]
+        page = SimpleNamespace(
+            width=595,
+            extract_text_lines=lambda strip=True, return_chars=False: lines,
+        )
+        with mock.patch('ledger.amex_import.pdfplumber.open', return_value=_FakePdf([page])):
+            stats = amex_import.import_file('dummy.pdf', self.card)
+
+        self.assertEqual(stats['transactions_created'], 2)
+        self.assertEqual(stats['total_warnings'], [])
+        bianchi = Transaction.objects.get(description='BIANCHI SRL')
+        scandic = Transaction.objects.get(description='Scandic CPH Strandpark Kastrup')
+        self.assertEqual(bianchi.splits.get(account=self.card).value_num, Decimal('-40.00'))
+        self.assertEqual(scandic.splits.get(account=self.card).value_num, Decimal('194.69'))
+
     def test_cedolino_skips_keyword_without_column_amount_and_balances(self):
         from types import SimpleNamespace
         from unittest import mock
