@@ -3,12 +3,13 @@ Parse an American Express Italy ("Blu American Express" / Carta Platinum/Gold
 Credit) monthly statement PDF and load its transactions into a single
 Credit Card account.
 
-The statement lists, in euro, every purchase/fee posted in the period plus
-one "ADDEBITO IN C/C SALVO BUON FINE" line: the direct-debit payment taken
-from the linked checking account to settle the previous statement. Despite
-its name (which refers to the debit on the *bank* account), from the card
-account's point of view this is a credit that reduces the balance owed, so
-it's parsed with the sign flipped relative to ordinary purchases/fees.
+The statement lists, in euro, every purchase/fee posted in the period,
+reversals/refunds marked with ``CR`` (on the same line or on a continuation
+line in the right-hand amount column), plus one "ADDEBITO IN C/C SALVO BUON
+FINE" line: the direct-debit payment taken from the linked checking account to
+settle the previous statement. From the card account's point of view both
+payments and ``CR`` reversals/refunds are credits that reduce the balance owed,
+so they are parsed with the sign flipped relative to ordinary purchases/fees.
 
 Rows have no stable identifier of their own, so a guid is derived from the
 row's fields — re-importing the same statement is therefore a no-op.
@@ -39,13 +40,53 @@ TRANSACTION_PATTERN = re.compile(
     r"^(?P<data_operazione>\d{2}\.\d{2}\.\d{2})\s+"
     r"(?P<data_registrazione>\d{2}\.\d{2}\.\d{2})\s+"
     r"(?P<descrizione>.+?)"
-    r"(?:\s+\d[\d,]*\.\d{2})?"  # optional foreign-currency amount (e.g. "58.41")
-    r"\s+(?P<importo>-?\d[\d.]*,\d{2})$"
+    r"(?:\s+-?(?:\d[\d,]*\.\d{2}|\d[\d.]*,\d{2}))?"  # optional foreign-currency amount (e.g. "58.41" or "1.417,50")
+    r"\s+(?P<importo>-?\d[\d.]*,\d{2})(?P<cr>\s*CR)?$"
 )
-TOTAL_SPESE_PATTERN = re.compile(r"^Totale nuove spese.*?(?P<importo>-?\d[\d.]*,\d{2})$")
-TOTAL_INTERESSI_PATTERN = re.compile(r"^Totale interessi.*?(?P<importo>-?\d[\d.]*,\d{2})$")
+TOTAL_SPESE_PATTERN = re.compile(r"^Totale nuove spese.*?(?P<importo>-?\d[\d.]*,\d{2})(?P<cr>\s*CR)?$")
+TOTAL_INTERESSI_PATTERN = re.compile(r"^Totale interessi.*?(?P<importo>-?\d[\d.]*,\d{2})(?P<cr>\s*CR)?$")
+CREDIT_MARKER_PATTERN = re.compile(r"(?:^|\s)CR$")
 
 PAYMENT_MARKER = "ADDEBITO IN C/C"
+
+
+def _extract_page_lines(page):
+    """Yield (line_text, has_credit_marker) pairs for a PDF page.
+
+    When pdfplumber's ``extract_text_lines`` and numeric ``width`` are available
+    (real PDF pages), a trailing ``CR`` is only treated as a credit marker if it
+    sits in the right-hand amount column (x1 >= 75% of page width), preventing
+    false positives from text in the description column (e.g. province code CR).
+    """
+    width = getattr(page, "width", None)
+    if hasattr(page, "extract_text_lines") and isinstance(width, (int, float)) and width > 0:
+        right_col_min_x = width * 0.75
+        for tl in page.extract_text_lines(strip=True, return_chars=False) or []:
+            text = (tl.get("text") or "").strip()
+            if not text:
+                continue
+            has_cr = bool(
+                CREDIT_MARKER_PATTERN.search(text)
+                and tl.get("x1", 0) >= right_col_min_x
+            )
+            yield text, has_cr
+        return
+
+    text = page.extract_text() or ""
+    for raw_line in text.split("\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+        yield line, bool(CREDIT_MARKER_PATTERN.search(line))
+
+
+def _mark_row_credit(row):
+    """Mark a parsed transaction row as a credit/reversal (negative importo)."""
+    if row["importo"] > 0:
+        row["importo"] = -row["importo"]
+    if not row["is_payment"] and not row["importo_str"].startswith("-"):
+        row["importo_str"] = f"-{row['importo_str']}"
+    row["is_credit"] = True
 
 
 def extract_rows(pdf_path):
@@ -59,15 +100,19 @@ def extract_rows(pdf_path):
     in_section = False
     section = "spese"
     card_number = ""
+    last_row = None
+    last_total_idx = None
+    pending_interessi_end = False
 
     with pdfplumber.open(pdf_path) as pdf:
         for page in pdf.pages:
-            text = page.extract_text() or ""
-
-            for raw_line in text.split("\n"):
-                line = raw_line.strip()
-                if not line:
-                    continue
+            for line, has_cr in _extract_page_lines(page):
+                if pending_interessi_end:
+                    if has_cr and last_total_idx is not None:
+                        sec, val = totals[last_total_idx]
+                        if val > 0:
+                            totals[last_total_idx] = (sec, -val)
+                    return rows, totals, card_number
 
                 if not card_number:
                     m = CARD_NUMBER_PATTERN.search(line)
@@ -80,18 +125,30 @@ def extract_rows(pdf_path):
                     continue
 
                 if TRANSACTIONS_HEADER.match(line) or line == "operazione data":
+                    last_row = None
+                    last_total_idx = None
                     continue
                 if any(line.startswith(marker) for marker in SECTION_END_MARKERS):
                     return rows, totals, card_number
                 if line == INTERESSI_HEADER:
                     section = "interessi"
+                    last_row = None
+                    last_total_idx = None
                     continue
 
                 total_match = TOTAL_SPESE_PATTERN.match(line) or TOTAL_INTERESSI_PATTERN.match(line)
                 if total_match:
-                    totals.append((section, _parse_amount(total_match.group("importo"))))
+                    total_val = _parse_amount(total_match.group("importo"))
+                    if total_val is not None:
+                        if total_match.group("cr") and total_val > 0:
+                            total_val = -total_val
+                        totals.append((section, total_val))
+                        last_total_idx = len(totals) - 1
+                    else:
+                        last_total_idx = None
+                    last_row = None
                     if section == "interessi":
-                        return rows, totals, card_number
+                        pending_interessi_end = True
                     continue
 
                 m = TRANSACTION_PATTERN.match(line)
@@ -99,11 +156,14 @@ def extract_rows(pdf_path):
                     descrizione = m.group("descrizione").strip()
                     importo = _parse_amount(m.group("importo"))
                     if importo is None:
+                        last_row = None
+                        last_total_idx = None
                         continue
                     is_payment = PAYMENT_MARKER in descrizione.upper()
-                    if is_payment:
+                    is_credit = bool(m.group("cr")) or importo < 0
+                    if is_payment and importo > 0:
                         importo = -importo
-                    rows.append({
+                    row = {
                         "data_operazione": m.group("data_operazione"),
                         "data_registrazione": m.group("data_registrazione"),
                         "descrizione": descrizione,
@@ -111,7 +171,23 @@ def extract_rows(pdf_path):
                         "importo_str": m.group("importo"),
                         "section": section,
                         "is_payment": is_payment,
-                    })
+                        "is_credit": is_credit or is_payment,
+                    }
+                    if is_credit:
+                        _mark_row_credit(row)
+                    rows.append(row)
+                    last_row = row
+                    last_total_idx = None
+                    continue
+
+                if has_cr:
+                    if last_row is not None:
+                        _mark_row_credit(last_row)
+                    elif last_total_idx is not None:
+                        sec, val = totals[last_total_idx]
+                        if val > 0:
+                            totals[last_total_idx] = (sec, -val)
+                        last_total_idx = None
 
     return rows, totals, card_number
 

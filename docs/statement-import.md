@@ -42,9 +42,10 @@ pickers.
 
 1. **File → Import American Express statement (PDF)…** (`/import/amex/`).
 2. Choose the target **Credit Card** account and upload the PDF.
-3. Purchases and fees are posted as charges; the monthly direct-debit
-   settlement line (`ADDEBITO IN C/C SALVO BUON FINE`) is posted with the sign
-   flipped, since from the card's point of view it reduces the balance owed.
+3. Purchases and fees are posted as charges; reversals/refunds marked `CR` and
+   the monthly direct-debit settlement line (`ADDEBITO IN C/C SALVO BUON FINE`)
+   are posted with the sign flipped, since from the card's point of view they
+   reduce the balance owed.
 
 ## Payslip (cedolino)
 
