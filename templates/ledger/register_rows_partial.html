@@ -64,7 +64,7 @@
                     style="padding:4px 14px;font-size:.8rem;">Delete</button>
           </form>
           {% if row.other_account_id %}
-          <a href="{% url 'account_register' row.other_account_id %}#txn-{{ txn.id }}"
+          <a href="{% url 'account_register' row.other_account_id %}?txn={{ txn.id }}#txn-{{ txn.id }}"
              class="btn btn-secondary"
              style="padding:4px 14px;font-size:.8rem;text-decoration:none;">Jump</a>
           {% endif %}

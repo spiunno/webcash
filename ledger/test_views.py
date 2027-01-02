@@ -203,6 +203,98 @@ class AccountRegisterAndSplitActionsTests(TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.context['rows'][0]['running'], Decimal('45.00'))
 
+    def test_account_register_focus_txn_expands_window_for_older_transactions(self):
+        # Create 150 transactions sharing dates to exercise post_date + enter_date + pk ordering
+        start = date(2025, 1, 1)
+        txns = []
+        for i in range(150):
+            txn, _, _ = self._add_txn(
+                start + timedelta(days=i // 3),
+                f'Entry {i}',
+                self.bank,
+                self.groceries,
+                Decimal('10.00'),
+            )
+            txns.append(txn)
+
+        register_url = reverse('account_register', args=[self.bank.pk])
+
+        # Focusing an older transaction (index 25) lowers offset to 25 - 20 = 5
+        resp = self.client.get(register_url, {'txn': str(txns[25].pk)})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.context['current_offset'], 5)
+        self.assertTrue(resp.context['has_more'])
+        rows = resp.context['rows']
+        self.assertEqual(len(rows), 145)
+        self.assertEqual(rows[0]['txn'].pk, txns[5].pk)
+        self.assertEqual(rows[0]['running'], Decimal('60.00'))
+        self.assertEqual(rows[20]['txn'].pk, txns[25].pk)
+        self.assertEqual(rows[20]['running'], Decimal('260.00'))
+        self.assertEqual(rows[-1]['running'], Decimal('1500.00'))
+
+        # Focusing near the beginning (index 5) clamps offset to 0
+        resp_near_start = self.client.get(register_url, {'txn': str(txns[5].pk)})
+        self.assertEqual(resp_near_start.context['current_offset'], 0)
+        self.assertFalse(resp_near_start.context['has_more'])
+        self.assertEqual(len(resp_near_start.context['rows']), 150)
+
+        # Focusing a recent transaction (within last 100) keeps default offset 50
+        resp_recent = self.client.get(register_url, {'txn': str(txns[120].pk)})
+        self.assertEqual(resp_recent.context['current_offset'], 50)
+        self.assertTrue(resp_recent.context['has_more'])
+        self.assertEqual(len(resp_recent.context['rows']), 100)
+
+        # Invalid or unrelated txn parameter falls back cleanly to default offset 50
+        other_txn, _, _ = self._add_txn(
+            date(2025, 1, 1), 'Card only', self.groceries, self.card, Decimal('15.00')
+        )
+        for bad_val in ('not-an-int', '9999999', str(other_txn.pk)):
+            resp_bad = self.client.get(register_url, {'txn': bad_val})
+            self.assertEqual(resp_bad.status_code, 200)
+            self.assertEqual(resp_bad.context['current_offset'], 50)
+            self.assertEqual(len(resp_bad.context['rows']), 100)
+
+    def test_transaction_edit_redirect_focuses_saved_txn_on_account_register(self):
+        txn, s1, s2 = self._add_txn(
+            date(2025, 4, 1), 'Old desc', self.bank, self.groceries, Decimal('-25.00')
+        )
+        register_url = reverse('account_register', args=[self.bank.pk])
+        payload = {
+            'post_date': '2025-04-01',
+            'description': 'New desc',
+            'back': register_url,
+            'split_0_id': str(s1.pk),
+            'split_0_account': str(self.bank.pk),
+            'split_0_value': '-25.00',
+            'split_0_memo': '',
+            'split_1_id': str(s2.pk),
+            'split_1_account': str(self.groceries.pk),
+            'split_1_value': '25.00',
+            'split_1_memo': '',
+        }
+        resp = self.client.post(reverse('transaction_edit', args=[txn.pk]), payload)
+        self.assertEqual(resp.status_code, 302)
+        self.assertEqual(resp['Location'], f'{register_url}?txn={txn.pk}#txn-{txn.pk}')
+
+        # Non-register back URLs are preserved without adding txn query/hash
+        payload['back'] = reverse('integrity_report')
+        resp_other = self.client.post(reverse('transaction_edit', args=[txn.pk]), payload)
+        self.assertRedirects(resp_other, reverse('integrity_report'))
+
+    def test_register_template_preserves_saved_txn_position_and_jump_links(self):
+        txn, _, _ = self._add_txn(
+            date(2025, 5, 1), 'Lunch', self.bank, self.groceries, Decimal('-14.00')
+        )
+        resp = self.client.get(reverse('account_register', args=[self.bank.pk]))
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, f"SAVED_TXN_STORAGE_KEY = 'webcash_saved_txn_{self.bank.pk}'")
+        self.assertContains(resp, "url.searchParams.set('txn', targetTxnId)")
+        self.assertContains(resp, 'row-just-saved')
+        self.assertContains(
+            resp,
+            f'{reverse("account_register", args=[self.groceries.pk])}?txn={txn.pk}#txn-{txn.pk}',
+        )
+
     def test_split_toggle_confirmed_and_unreconcile(self):
         _, split, _ = self._add_txn(
             date(2025, 2, 1), 'Coffee', self.bank, self.groceries, Decimal('-3.50')

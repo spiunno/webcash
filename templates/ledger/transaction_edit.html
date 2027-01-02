@@ -92,7 +92,7 @@
                     style="background:none;border:none;color:var(--danger);cursor:pointer;font-size:1rem;padding:4px;">✕</button>
           </td>
           <td style="text-align:center;">
-            <a class="jump-link" href="/account/{{ s.account.id }}/#txn-{{ txn.id }}"
+            <a class="jump-link" href="/account/{{ s.account.id }}/?txn={{ txn.id }}#txn-{{ txn.id }}"
                title="View in account register"
                style="font-size:.85rem;color:var(--accent);text-decoration:none;opacity:.7;"
                onmouseover="this.style.opacity=1" onmouseout="this.style.opacity=.7">&#8599;</a>
@@ -576,7 +576,7 @@ function upgradeSelectToPicker(selectEl, accounts) {
     if (!link) return;
     const accId = sel ? sel.value : '';
     if (accId) {
-      link.href = `/account/${accId}/#txn-${TXN_ID}`;
+      link.href = `/account/${accId}/?txn=${TXN_ID}#txn-${TXN_ID}`;
       link.style.opacity = '.7';
       link.style.pointerEvents = '';
     } else {

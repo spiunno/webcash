@@ -1,5 +1,7 @@
 from datetime import date as date_type
 from decimal import Decimal
+import re
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
@@ -10,6 +12,20 @@ from django.shortcuts import get_object_or_404, redirect, render
 from ledger.models import Account, Split, Transaction, UserPreferences, get_price
 
 from .common import _parse_finite_decimal, _safe_redirect_url
+
+_ACCOUNT_REGISTER_PATH_RE = re.compile(r'^/account/\d+/$')
+
+
+def _with_focused_txn(url, txn_id):
+    """When returning to an account register URL, focus the saved transaction."""
+    if not isinstance(url, str):
+        return url
+    parts = urlsplit(url)
+    if not _ACCOUNT_REGISTER_PATH_RE.match(parts.path):
+        return url
+    params = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != 'txn']
+    params.append(('txn', str(txn_id)))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(params), f'txn-{txn_id}'))
 
 
 @login_required
@@ -193,7 +209,7 @@ def transaction_edit(request, txn_id):
                 messages.success(request, 'Transaction saved.')
                 if is_partial:
                     return JsonResponse({'ok': True})
-                return redirect(_safe_redirect_url(request, back, 'dashboard'))
+                return redirect(_with_focused_txn(_safe_redirect_url(request, back, 'dashboard'), txn.pk))
 
     splits = list(txn.splits.select_related('account').all())
     account_currencies = {str(acc.id): acc.commodity_mnemonic for acc in all_accounts}

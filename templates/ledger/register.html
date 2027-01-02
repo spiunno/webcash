@@ -232,7 +232,7 @@ window.CURRENT_TAB = {id:'account-{{ account.id }}', label:'{{ account.name|esca
                           style="padding:4px 14px;font-size:.8rem;">Delete</button>
                 </form>
                 {% if row.other_account_id %}
-                <a href="{% url 'account_register' row.other_account_id %}#txn-{{ txn.id }}"
+                <a href="{% url 'account_register' row.other_account_id %}?txn={{ txn.id }}#txn-{{ txn.id }}"
                    class="btn btn-secondary"
                    style="padding:4px 14px;font-size:.8rem;text-decoration:none;">Jump</a>
                 {% endif %}
@@ -425,6 +425,17 @@ window.CURRENT_TAB = {id:'account-{{ account.id }}', label:'{{ account.name|esca
   #register-table td.col-hidden,
   #register-table th.col-hidden { display: none; }
   #filter-row th.col-hidden { display: none; }
+
+  /* brief highlight after saving an edited transaction */
+  @keyframes savedRowFlash {
+    0%   { background: color-mix(in srgb, var(--accent) 26%, #fff); }
+    65%  { background: color-mix(in srgb, var(--accent) 14%, #fff); }
+    100% { background: var(--row-bg, transparent); }
+  }
+  #register-table .register-row.row-even { --row-bg: var(--table-alt); }
+  #register-table .register-row.row-just-saved td {
+    animation: savedRowFlash 1.8s ease-out;
+  }
 </style>
 
 <script>
@@ -432,6 +443,8 @@ window.CURRENT_TAB = {id:'account-{{ account.id }}', label:'{{ account.name|esca
 
   const table  = document.getElementById('register-table');
   const tbody  = table?.querySelector('tbody');
+  const CURRENT_ACCOUNT_ID = '{{ account.id }}';
+  const SAVED_TXN_STORAGE_KEY = 'webcash_saved_txn_{{ account.id }}';
 
   /* ═══════════════════════════════════════════════════════════
      COLUMN DEFINITIONS
@@ -752,6 +765,9 @@ window.CURRENT_TAB = {id:'account-{{ account.id }}', label:'{{ account.name|esca
     if (!e.target.classList.contains('edit-inline-btn')) return;
     const detailRow = e.target.closest('.detail-row');
     const inner = detailRow.querySelector('.detail-inner');
+    if (detailRow._origInnerHtml === undefined) {
+      detailRow._origInnerHtml = inner.innerHTML;
+    }
     inner.innerHTML = '<div style="padding:16px;color:var(--text-muted);font-size:.85rem;">Loading…</div>';
     const res = await fetch(detailRow.dataset.editUrl);
     inner.innerHTML = await res.text();
@@ -873,7 +889,13 @@ window.CURRENT_TAB = {id:'account-{{ account.id }}', label:'{{ account.name|esca
     body.addEventListener('input', updateBalance);
     updateBalance();
 
-    inner.querySelector('#pi-cancel').addEventListener('click', () => { location.reload(); });
+    inner.querySelector('#pi-cancel').addEventListener('click', () => {
+      if (detailRow._origInnerHtml !== undefined) {
+        inner.innerHTML = detailRow._origInnerHtml;
+      } else {
+        location.reload();
+      }
+    });
 
     form.addEventListener('submit', async function (e) {
       e.preventDefault();
@@ -886,7 +908,49 @@ window.CURRENT_TAB = {id:'account-{{ account.id }}', label:'{{ account.name|esca
       const bodyText = await res.text();
       if (res.ok && (res.headers.get('content-type') || '').includes('application/json')) {
         const data = JSON.parse(bodyText);
-        if (data && data.ok) { location.reload(); return; }
+        if (data && data.ok) {
+          const txnId = detailRow.dataset.for || '';
+          const nextRegRow = detailRow.nextElementSibling?.classList.contains('register-row')
+            ? detailRow.nextElementSibling
+            : null;
+          const prevDetailRow = detailRow.previousElementSibling?.previousElementSibling;
+          const prevRegRow = prevDetailRow?.previousElementSibling?.classList.contains('register-row')
+            ? prevDetailRow.previousElementSibling
+            : null;
+          const fallbackTxnId = nextRegRow?.dataset.txn || prevRegRow?.dataset.txn || '';
+
+          const stillInAccount = Array.from(body.querySelectorAll('.acct-picker-value'))
+            .some(el => String(el.value) === CURRENT_ACCOUNT_ID);
+          const targetTxnId = (stillInAccount ? txnId : '') || fallbackTxnId;
+
+          try {
+            if (targetTxnId) {
+              sessionStorage.setItem(SAVED_TXN_STORAGE_KEY, JSON.stringify({
+                txnId: targetTxnId,
+                fallbackTxnId,
+              }));
+            } else {
+              sessionStorage.removeItem(SAVED_TXN_STORAGE_KEY);
+            }
+          } catch (_) {}
+
+          const url = new URL(window.location.href);
+          if (targetTxnId) {
+            url.searchParams.set('txn', targetTxnId);
+            url.hash = '#txn-' + targetTxnId;
+          } else {
+            url.searchParams.delete('txn');
+            url.hash = '';
+          }
+
+          if (url.pathname === window.location.pathname && url.search === window.location.search) {
+            history.replaceState(null, '', url.toString());
+            window.location.reload();
+          } else {
+            window.location.replace(url.toString());
+          }
+          return;
+        }
       }
       inner.innerHTML = bodyText;
       window.initDatepickers?.(inner);
@@ -895,20 +959,51 @@ window.CURRENT_TAB = {id:'account-{{ account.id }}', label:'{{ account.name|esca
   }
 
   /* ═══════════════════════════════════════════════════════════
-     JUMP TO TRANSACTION via URL hash #txn-{id}
-     or AUTO-SCROLL TO BOTTOM when no hash is present
+     JUMP TO TRANSACTION via URL hash #txn-{id} / ?txn={id}
+     or AUTO-SCROLL TO BOTTOM when no target is present
   ═══════════════════════════════════════════════════════════ */
   (function () {
-    const m = window.location.hash.match(/^#txn-(\d+)$/);
-    if (m) {
-      const txnId = m[1];
-      const row    = document.querySelector(`.register-row[data-txn="${txnId}"]`);
-      const detail = document.querySelector(`.detail-row[data-for="${txnId}"]`);
-      if (row && detail) {
+    let savedState = null;
+    try {
+      const raw = sessionStorage.getItem(SAVED_TXN_STORAGE_KEY);
+      if (raw) {
+        sessionStorage.removeItem(SAVED_TXN_STORAGE_KEY);
+        savedState = JSON.parse(raw);
+      }
+    } catch (_) {}
+
+    const hashMatch = window.location.hash.match(/^#txn-(\d+)$/);
+    const queryTxn = new URLSearchParams(window.location.search).get('txn');
+    const targetTxnId = (hashMatch && hashMatch[1])
+      || (queryTxn && /^\d+$/.test(queryTxn) ? queryTxn : null)
+      || (savedState && savedState.txnId)
+      || null;
+
+    const findRow = id => id ? document.querySelector(`.register-row[data-txn="${id}"]`) : null;
+
+    let row = findRow(targetTxnId);
+    let isFromSave = Boolean(savedState && targetTxnId && String(savedState.txnId) === String(targetTxnId));
+    if (!row && savedState && savedState.fallbackTxnId) {
+      row = findRow(savedState.fallbackTxnId);
+      isFromSave = Boolean(row);
+    }
+
+    if (row) {
+      if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
+      const resolvedId = row.dataset.txn;
+      const detail = document.querySelector(`.detail-row[data-for="${resolvedId}"]`);
+      if (isFromSave) {
         closeAll();
-        detail.style.display = '';
-        row.classList.add('expanded');
-        setTimeout(() => row.scrollIntoView({ behavior: 'smooth', block: 'center' }), 80);
+        row.classList.add('row-just-saved');
+        row.addEventListener('animationend', () => row.classList.remove('row-just-saved'), { once: true });
+        row.scrollIntoView({ behavior: 'instant', block: 'center' });
+      } else {
+        if (detail) {
+          closeAll();
+          detail.style.display = '';
+          row.classList.add('expanded');
+        }
+        row.scrollIntoView({ behavior: 'instant', block: 'center' });
       }
     } else {
       // Scroll to bottom so newest transactions are visible immediately

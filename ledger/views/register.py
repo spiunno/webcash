@@ -2,7 +2,7 @@ from decimal import Decimal
 import math
 
 from django.contrib.auth.decorators import login_required
-from django.db.models import Sum
+from django.db.models import Q, Sum
 from django.db.models.functions import Coalesce
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404, render
@@ -10,6 +10,7 @@ from django.shortcuts import get_object_or_404, render
 from ledger.models import Account, Split, UserPreferences
 
 _REGISTER_PAGE_SIZE = 100
+_REGISTER_FOCUS_CONTEXT = 20
 
 
 def _build_register_rows(account, splits, balance_before):
@@ -60,6 +61,36 @@ def account_register(request, account_id):
     )
     total_count = base_qs.count()
     offset = max(0, total_count - _REGISTER_PAGE_SIZE)
+
+    focus_txn_param = request.GET.get('txn', '').strip()
+    focus_txn_id = None
+    if focus_txn_param:
+        try:
+            focus_txn_id = int(focus_txn_param)
+        except ValueError:
+            focus_txn_id = None
+
+    if focus_txn_id is not None and offset > 0:
+        focus_split = (
+            base_qs.filter(transaction_id=focus_txn_id)
+            .values('pk', 'transaction__post_date', 'transaction__enter_date')
+            .first()
+        )
+        if focus_split is not None:
+            preceding_count = base_qs.filter(
+                Q(transaction__post_date__lt=focus_split['transaction__post_date'])
+                | Q(
+                    transaction__post_date=focus_split['transaction__post_date'],
+                    transaction__enter_date__lt=focus_split['transaction__enter_date'],
+                )
+                | Q(
+                    transaction__post_date=focus_split['transaction__post_date'],
+                    transaction__enter_date=focus_split['transaction__enter_date'],
+                    pk__lt=focus_split['pk'],
+                )
+            ).count()
+            if preceding_count < offset:
+                offset = max(0, preceding_count - _REGISTER_FOCUS_CONTEXT)
 
     if offset > 0:
         balance_before_raw = (
