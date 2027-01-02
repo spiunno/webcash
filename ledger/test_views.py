@@ -361,6 +361,23 @@ class AccountRegisterAndSplitActionsTests(TestCase):
         self.assertRedirects(resp_cancel, reverse('account_register', args=[self.bank.pk]))
         self.assertNotIn(session_key, self.client.session)
 
+    def test_reconcile_done_button_not_hidden_by_css_rule(self):
+        import re
+
+        self._add_txn(date(2025, 3, 10), 'Purchase', self.groceries, self.card, Decimal('100.00'))
+        self.client.post(reverse('reconcile_start', args=[self.card.pk]), {
+            'statement_date': '2025-03-31',
+            'ending_balance': '100.00',
+        })
+        resp = self.client.get(reverse('reconcile_view', args=[self.card.pk]))
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode('utf-8')
+        # Regression guard for #48: #rec-done-btn CSS rule must not hardcode display: none
+        css_block = re.search(r'#rec-done-btn\s*\{[^}]*\}', html)
+        self.assertIsNotNone(css_block)
+        self.assertNotIn('display: none', css_block.group(0))
+        self.assertIn("doneBtn.style.display = isBalanced ? 'inline-block' : 'none';", html)
+
 
 class TransactionCrudAndAutocompleteTests(TestCase):
     def setUp(self):

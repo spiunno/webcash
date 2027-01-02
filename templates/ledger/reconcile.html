@@ -73,7 +73,7 @@ window.CURRENT_TAB = {id:'account-{{ account.id }}', label:'{{ account.name|esca
   #rec-done-btn {
     padding: 8px 24px; font-size: .9rem;
     background: var(--success); color: #fff; border: none; border-radius: 6px;
-    cursor: pointer; font-weight: 700; display: none;
+    cursor: pointer; font-weight: 700;
   }
   #rec-done-btn:hover { opacity: .88; }
 
@@ -104,7 +104,7 @@ window.CURRENT_TAB = {id:'account-{{ account.id }}', label:'{{ account.name|esca
     <h2>Reconcile: {{ account.name }}</h2>
     <a href="{% url 'reconcile_postpone' account.id %}" class="btn-postpone">Postpone</a>
     <a href="{% url 'reconcile_cancel' account.id %}" class="btn-cancel">Cancel</a>
-    <button type="submit" id="rec-done-btn">✓ Done</button>
+    <button type="submit" id="rec-done-btn" style="display:none;">✓ Done</button>
   </div>
 
   {# ── Two columns ── #}
@@ -263,16 +263,18 @@ window.CURRENT_TAB = {id:'account-{{ account.id }}', label:'{{ account.name|esca
 
     const reconciledBalance = START + inTotal - outTotal;
     const diff = ENDING - reconciledBalance;
+    const isBalanced = Math.abs(diff) < 0.005;
+    const displayDiff = isBalanced ? 0 : diff;
 
     document.getElementById('rec-balance').innerHTML = fmt(reconciledBalance);
 
     const diffEl = document.getElementById('rec-diff');
-    const sign = diff > 0 ? '+' : '';
-    diffEl.innerHTML = sign + fmt(diff);
+    const sign = displayDiff > 0 ? '+' : '';
+    diffEl.innerHTML = sign + fmt(displayDiff);
     diffEl.className = 'ind-value ' + (diff < -0.005 ? 'diff-negative' : diff > 0.005 ? 'diff-positive' : 'diff-zero');
 
     const doneBtn = document.getElementById('rec-done-btn');
-    doneBtn.style.display = Math.abs(diff) < 0.005 ? '' : 'none';
+    doneBtn.style.display = isBalanced ? 'inline-block' : 'none';
   }
 
   // Individual checkboxes
