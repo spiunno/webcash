@@ -7,13 +7,18 @@
    * Searchable account picker dropdown widget.
    * Expects `.acct-picker-search`, `.acct-picker-value`, and `.acct-picker-drop`
    * inside `pickerEl`. Attaches `pickerEl._setPickerValue(id)` for programmatic updates.
+   * Optional `options`: `{ allowEmpty: boolean, emptyLabel: string }`.
    */
-  function initAccountPicker(pickerEl, accounts, selectedId) {
+  function initAccountPicker(pickerEl, accounts, selectedId, options) {
     if (!pickerEl) return;
     const search = pickerEl.querySelector('.acct-picker-search');
     const hidden = pickerEl.querySelector('.acct-picker-value');
     const drop   = pickerEl.querySelector('.acct-picker-drop');
     if (!search || !hidden || !drop) return;
+
+    const opts = options || {};
+    const allowEmpty = Boolean(opts.allowEmpty);
+    const emptyLabel = opts.emptyLabel || '— none —';
 
     let confirmedId = selectedId ? String(selectedId) : (hidden.value ? String(hidden.value) : '');
 
@@ -46,18 +51,31 @@
     function render(q) {
       const lq = (q || '').toLowerCase();
       results = lq ? accounts.filter(a => a.name.toLowerCase().includes(lq)) : accounts.slice();
+      if (allowEmpty && (!lq || emptyLabel.toLowerCase().includes(lq))) {
+        results.unshift({ id: '', name: emptyLabel, _empty: true });
+      }
       focusedIdx = -1;
       drop.innerHTML = results.length
-        ? results.map((a, i) => `<div class="acct-picker-opt" data-idx="${i}">${hlMark(a.name, q)}</div>`).join('')
+        ? results.map((a, i) => {
+            const cls = a._empty ? 'acct-picker-opt acct-picker-opt-empty' : 'acct-picker-opt';
+            return `<div class="${cls}" data-idx="${i}">${hlMark(a.name, q)}</div>`;
+          }).join('')
         : '<div class="acct-picker-empty">No matching accounts</div>';
       drop.classList.add('open');
     }
 
     function pick(acc) {
-      confirmedId = String(acc.id);
-      hidden.value = confirmedId;
-      search.value = acc.name;
-      search.classList.add('has-value');
+      if (acc._empty || acc.id === '') {
+        confirmedId = '';
+        hidden.value = '';
+        search.value = '';
+        search.classList.remove('has-value');
+      } else {
+        confirmedId = String(acc.id);
+        hidden.value = confirmedId;
+        search.value = acc.name;
+        search.classList.add('has-value');
+      }
       drop.classList.remove('open');
       focusedIdx = -1;
       hidden.dispatchEvent(new Event('change', { bubbles: true }));
@@ -65,6 +83,15 @@
 
     function restore() {
       drop.classList.remove('open');
+      if (allowEmpty && search.value.trim() === '') {
+        const changed = confirmedId !== '';
+        confirmedId = '';
+        hidden.value = '';
+        search.value = '';
+        search.classList.remove('has-value');
+        if (changed) hidden.dispatchEvent(new Event('change', { bubbles: true }));
+        return;
+      }
       if (confirmedId) {
         const acc = accounts.find(a => String(a.id) === confirmedId);
         if (acc) {

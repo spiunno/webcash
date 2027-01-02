@@ -52,16 +52,12 @@ window.CURRENT_TAB = {id:'accounts', label:'Accounts', url:'{% url "accounts_ove
       <!-- Parent Account -->
       <div class="form-group" style="grid-column:1/3">
         <label for="id_parent">Parent Account</label>
-        <select id="id_parent" name="parent">
-          <option value="">— none (top-level) —</option>
-          {% for a in all_accounts %}
-          {% if not account or a.id != account.id %}
-          <option value="{{ a.id }}" {% if initial.parent_id == a.id|stringformat:"s" %}selected{% endif %}>
-            {{ a.full_path }}
-          </option>
-          {% endif %}
-          {% endfor %}
-        </select>
+        <div class="acct-picker" id="parent-account-picker">
+          <input type="text" id="id_parent" class="acct-picker-search parent-picker-input"
+                 placeholder="— none (top-level) — type to search…" autocomplete="off">
+          <input type="hidden" name="parent" class="acct-picker-value" value="{{ initial.parent_id }}">
+          <div class="acct-picker-drop"></div>
+        </div>
       </div>
 
       <!-- Description -->
@@ -151,6 +147,19 @@ window.CURRENT_TAB = {id:'accounts', label:'Accounts', url:'{% url "accounts_ove
   </form>
 </div>
 
+<style>
+  #parent-account-picker .parent-picker-input {
+    padding: 8px 12px;
+    font-size: .9rem;
+    border-radius: 5px;
+  }
+  #parent-account-picker .acct-picker-opt-empty {
+    color: var(--text-muted);
+    font-style: italic;
+  }
+</style>
+
+{{ parent_accounts_json|json_script:"parent-accounts-data" }}
 <script>
 function onNamespaceChange(val) {
   const isSec = val === 'SECURITY';
@@ -166,6 +175,15 @@ function onNamespaceChange(val) {
     sec.name = 'commodity_mnemonic_sec';
   }
 }
-(function(){ onNamespaceChange(document.getElementById('id_namespace').value); })();
+(function () {
+  onNamespaceChange(document.getElementById('id_namespace').value);
+  const accounts = JSON.parse(document.getElementById('parent-accounts-data').textContent);
+  initAccountPicker(
+    document.getElementById('parent-account-picker'),
+    accounts,
+    '{{ initial.parent_id|escapejs }}',
+    { allowEmpty: true, emptyLabel: '— none (top-level) —' }
+  );
+})();
 </script>
 {% endblock %}
