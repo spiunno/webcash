@@ -102,6 +102,43 @@ def accounts_overview(request):
     })
 
 
+def _sorted_parent_accounts(exclude_account=None):
+    """Return candidate parent accounts sorted alphabetically by full path."""
+    accounts = list(Account.objects.all())
+    by_id = {a.pk: a for a in accounts}
+
+    def _full_path(acct):
+        parts = []
+        cur = acct
+        visited = set()
+        while cur is not None and cur.pk not in visited:
+            visited.add(cur.pk)
+            parts.append(cur.name)
+            cur = by_id.get(cur.parent_id) if cur.parent_id else None
+        return ':'.join(reversed(parts))
+
+    excluded_ids = set()
+    if exclude_account is not None:
+        excluded_ids.add(exclude_account.pk)
+        changed = True
+        while changed:
+            changed = False
+            for a in accounts:
+                if a.pk not in excluded_ids and a.parent_id in excluded_ids:
+                    excluded_ids.add(a.pk)
+                    changed = True
+
+    entries = [
+        (a, _full_path(a))
+        for a in accounts
+        if a.pk not in excluded_ids
+    ]
+    entries.sort(key=lambda item: item[1].lower())
+    for a, path in entries:
+        a.cached_full_path = path
+    return [a for a, _ in entries]
+
+
 def _account_form_ctx(all_accounts, instance=None, post=None):
     """Build template context for the account form."""
     if post:
@@ -143,6 +180,13 @@ def _account_form_ctx(all_accounts, instance=None, post=None):
         }
     return {
         'all_accounts': all_accounts,
+        'parent_accounts_json': [
+            {
+                'id': a.pk,
+                'name': getattr(a, 'cached_full_path', None) or a.full_path(),
+            }
+            for a in all_accounts
+        ],
         'type_choices': Account.TYPE_CHOICES,
         'namespace_choices': Account.NAMESPACE_CHOICES,
         'fraction_choices': Account.FRACTION_CHOICES,
@@ -154,7 +198,7 @@ def _account_form_ctx(all_accounts, instance=None, post=None):
 
 @login_required
 def account_new(request):
-    all_accounts = list(Account.objects.order_by('account_type', 'name'))
+    all_accounts = _sorted_parent_accounts()
     errors = []
 
     if request.method == 'POST':
@@ -171,7 +215,7 @@ def account_new(request):
 @login_required
 def account_edit(request, account_id):
     acct = get_object_or_404(Account, pk=account_id)
-    all_accounts = list(Account.objects.order_by('account_type', 'name'))
+    all_accounts = _sorted_parent_accounts(exclude_account=acct)
     errors = []
 
     if request.method == 'POST':

@@ -564,6 +564,59 @@ class AccountCrudTests(TestCase):
         self.assertEqual(acct.commodity_mnemonic, 'CHF')
         self.assertEqual(acct.code, '1010')
 
+    def test_account_form_parent_picker_is_searchable_and_alphabetical(self):
+        # Create accounts across multiple types & depths in non-alphabetical order
+        zebra = Account.objects.create(
+            name='Zebra', account_type=Account.BANK, parent=self.root_assets
+        )
+        bank = Account.objects.create(
+            name='bank', account_type=Account.BANK, parent=self.root_assets
+        )
+        sub_bank = Account.objects.create(
+            name='Checking', account_type=Account.BANK, parent=bank
+        )
+        expenses = Account.objects.create(
+            name='Expenses', account_type=Account.EXPENSE, placeholder=True
+        )
+        dining = Account.objects.create(
+            name='Dining', account_type=Account.EXPENSE, parent=expenses
+        )
+        liab = Account.objects.create(
+            name='Liabilities', account_type=Account.LIABILITY, placeholder=True
+        )
+
+        # New account page: all accounts sorted alphabetically (case-insensitive) by full_path
+        resp_new = self.client.get(reverse('account_new'))
+        self.assertEqual(resp_new.status_code, 200)
+        self.assertContains(resp_new, 'id="parent-account-picker"')
+        self.assertContains(resp_new, 'id="parent-accounts-data"')
+        self.assertContains(resp_new, 'allowEmpty: true')
+        names_new = [entry['name'] for entry in resp_new.context['parent_accounts_json']]
+        self.assertEqual(names_new, [
+            'Assets',
+            'Assets:bank',
+            'Assets:bank:Checking',
+            'Assets:Zebra',
+            'Expenses',
+            'Expenses:Dining',
+            'Liabilities',
+        ])
+
+        # Edit account page: excludes self ('Assets:bank') and its descendant ('Assets:bank:Checking')
+        resp_edit = self.client.get(reverse('account_edit', args=[bank.pk]))
+        self.assertEqual(resp_edit.status_code, 200)
+        names_edit = [entry['name'] for entry in resp_edit.context['parent_accounts_json']]
+        self.assertEqual(names_edit, [
+            'Assets',
+            'Assets:Zebra',
+            'Expenses',
+            'Expenses:Dining',
+            'Liabilities',
+        ])
+        self.assertEqual(resp_edit.context['initial']['parent_id'], str(self.root_assets.pk))
+        # Ensure unused locals are referenced cleanly
+        self.assertTrue(all(a.pk for a in (zebra, sub_bank, dining, liab)))
+
 
 class PriceEndpointsAndCommandTests(TestCase):
     def setUp(self):
